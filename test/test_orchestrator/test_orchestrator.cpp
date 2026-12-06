@@ -1614,6 +1614,59 @@ static void test_reconnect_publishes_node_availability_before_gateway_online(voi
     TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.availability[1].payload.c_str());
 }
 
+// If a node's availability write fails while MQTT stays connected, the
+// gateway's own "online" waits: with avty_mode all, Home Assistant would
+// otherwise combine the node's stale retained "online" with it. The next tick
+// retries the node, and the gateway follows once that write succeeds.
+static void test_gateway_online_waits_for_failed_node_availability(void) {
+    AvailRig rig;
+    rig.packet(10);
+    rig.clock.set(5 * kMin);
+    rig.packet(11);
+
+    rig.mqtt.connected_ = false;
+    rig.mqtt.connectShouldSucceed = false;
+    rig.at(60 * kMin);  // offline decided while disconnected
+    rig.mqtt.availability.clear();
+
+    rig.mqtt.connectShouldSucceed = true;
+    rig.mqtt.failPublishTopics.insert(kKitchenAvail);
+    rig.at(61 * kMin);
+    TEST_ASSERT_TRUE(rig.mqtt.connected_);
+    TEST_ASSERT_EQUAL_UINT32(0, rig.mqtt.availability.size());  // no gateway "online" yet
+
+    rig.mqtt.failPublishTopics.clear();
+    rig.at(61 * kMin + 1);
+    TEST_ASSERT_EQUAL_UINT32(2, rig.mqtt.availability.size());
+    TEST_ASSERT_EQUAL_STRING(kKitchenAvail, rig.mqtt.availability[0].topic.c_str());
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.availability[0].payload.c_str());
+    TEST_ASSERT_EQUAL_STRING("lora/incoming/gateway/status", rig.mqtt.availability[1].topic.c_str());
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.availability[1].payload.c_str());
+}
+
+// A node that expires on the very tick the broker comes back is announced
+// offline: expiry is recomputed before the reconnect republishes availability,
+// so the cached "online" never goes out.
+static void test_reconnect_recomputes_expiry_before_publishing(void) {
+    AvailRig rig;
+    rig.packet(10);
+    rig.clock.set(5 * kMin);
+    rig.packet(11);  // interval 5 min, offline after 22 min
+
+    rig.mqtt.connected_ = false;
+    rig.mqtt.connectShouldSucceed = false;
+    rig.at(10 * kMin);  // still online, reconnect fails
+    rig.mqtt.availability.clear();
+
+    rig.mqtt.connectShouldSucceed = true;
+    rig.at(30 * kMin);  // reconnects on the tick the node expires
+    TEST_ASSERT_TRUE(rig.mqtt.connected_);
+    TEST_ASSERT_EQUAL_UINT32(2, rig.mqtt.availability.size());
+    TEST_ASSERT_EQUAL_STRING(kKitchenAvail, rig.mqtt.availability[0].topic.c_str());
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.availability[0].payload.c_str());
+    TEST_ASSERT_EQUAL_STRING("lora/incoming/gateway/status", rig.mqtt.availability[1].topic.c_str());
+}
+
 // A long outage must not become the learned report interval: the first
 // packet back after the node went offline does not teach one, so the next
 // silence is judged by the last credible interval (17 min), not 18 hours.
@@ -2507,6 +2560,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_mqtt_reconnect_republishes_current_availability);
     RUN_TEST(test_cold_start_reports_approved_nodes_offline_before_gateway_online);
     RUN_TEST(test_reconnect_publishes_node_availability_before_gateway_online);
+    RUN_TEST(test_gateway_online_waits_for_failed_node_availability);
+    RUN_TEST(test_reconnect_recomputes_expiry_before_publishing);
     RUN_TEST(test_outage_does_not_inflate_report_interval);
     RUN_TEST(test_late_packet_does_not_teach_interval_even_before_offline_tick);
     RUN_TEST(test_pending_node_has_no_availability);
