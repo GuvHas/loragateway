@@ -531,10 +531,12 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     }
 
     // Deduplicate retransmissions: track the highest (bootCount, seq)
-    // accepted per node and drop anything that isn't strictly newer, except
-    // that a higher bootCount (a normal reboot) always resets the check --
-    // a rebooted node's own seq counter restarts at 0 and would otherwise
-    // look like an endless stream of "already seen" values -- and so does a
+    // accepted per node and drop anything that isn't strictly newer. On
+    // current loratemp bootCount counts wakes, so normally both counters go
+    // up together and the loss window carries on. A higher bootCount with a
+    // seq that did not go up means the node's counters restarted, which
+    // resets the check -- its seq would otherwise look like an endless
+    // stream of "already seen" values -- and so does a
     // bootCount of exactly 1, this codebase's established cold-boot signal
     // (RTC memory, and so bootCount, resets to 0 only on power loss -- a
     // flash or battery swap -- and the node increments it to 1 before ever
@@ -572,8 +574,17 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
             PacketLossWindow& window = lossByNode_[reading.id];
             window.reset();
             window.received(reading.seq);
+        } else if (reading.bootCount > seenIt->second.bootCount && reading.seq > seenIt->second.seq) {
+            // The normal case: loratemp increments bootCount on every
+            // deep-sleep wake, not only on a reset, so a newer packet in the
+            // same session has both counters higher. Keep the loss window, so
+            // a skipped seq in between counts as lost.
+            seenIt->second = LastSeen{reading.bootCount, reading.seq};
+            lossByNode_[reading.id].received(reading.seq);
         } else if (reading.bootCount > seenIt->second.bootCount ||
                    (reading.bootCount == 1 && reading.bootCount != seenIt->second.bootCount)) {
+            // A new session: bootCount went up but seq did not (the node's
+            // counters restarted), or a cold boot (bootCount 1).
             seenIt->second = LastSeen{reading.bootCount, reading.seq};
             PacketLossWindow& window = lossByNode_[reading.id];
             window.reset();

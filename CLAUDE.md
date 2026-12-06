@@ -144,7 +144,10 @@ to save one byte.
 - `loss` is the percentage of the node's last 100 expected packets that never
   arrived, worked out from gaps in `seq` (`PacketLossWindow`, one per node).
   It starts over whenever the deduplication watermark resets (first sighting,
-  higher `boot`, `boot == 1`), because `seq` restarts with the node. It is
+  `boot == 1`, or a higher `boot` whose `seq` did not go up), because `seq`
+  restarts with the node. loratemp increments `boot` on every deep-sleep
+  wake, so a higher `boot` with a higher `seq` is the same session and keeps
+  the window; resetting there made the loss read 0 % (fixed in 2026-12). It is
   `null` when the payload has no `seq`. Duplicates do not change it. A gap
   counts as at most 100 lost packets. RAM only, so it also starts over when
   the gateway restarts.
