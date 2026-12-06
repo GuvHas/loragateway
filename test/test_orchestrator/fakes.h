@@ -78,23 +78,35 @@ public:
             fail->second--;
             return false;
         }
-        // What the broker holds for each retained topic. An empty retained
-        // payload clears it, as on a real broker.
-        if (retain) {
-            if (payload.empty()) retained.erase(topic);
-            else retained[topic] = payload;
-        }
-        // Availability ("<base>/<id>/availability") is recorded on its own, so the many tests that count readings and discovery
-        // messages in `published` don't depend on it.
-        // The gateway's own "<base>/gateway/status" goes there too, so tests
-        // can check the order in which availability is announced.
+        // Everything below records a publish the broker accepted. A failed
+        // publish returned above and changed nothing.
+        publishLog.push_back(PublishedMessage{topic, payload, retain});
+        // Availability ("<base>/<id>/availability") and the gateway's own
+        // "<base>/gateway/status" are recorded on their own, so the many
+        // tests that count readings and discovery messages in `published`
+        // don't depend on them.
         auto endsWith = [&](const std::string& suffix) {
             return topic.size() > suffix.size() &&
                    topic.compare(topic.size() - suffix.size(), suffix.size(), suffix) == 0;
         };
         bool isAvailability = endsWith("/availability") || endsWith("/gateway/status");
         (isAvailability ? availability : published).push_back(PublishedMessage{topic, payload, retain});
+        // What the broker holds for each retained topic. A successful empty
+        // retained publish deletes the entry, as on a real broker.
+        if (retain) {
+            if (payload.empty()) retained.erase(topic);
+            else retained[topic] = payload;
+        }
         return true;
+    }
+
+    // Test helper: position in publishLog of the first successful publish of
+    // `payload` on `topic` at or after `from`, or -1 if there is none.
+    int logIndexOf(const std::string& topic, const std::string& payload, size_t from = 0) const {
+        for (size_t i = from; i < publishLog.size(); ++i) {
+            if (publishLog[i].topic == topic && publishLog[i].payload == payload) return static_cast<int>(i);
+        }
+        return -1;
     }
 
     // Test helper: the payload of the last availability message on `topic`,
@@ -132,6 +144,8 @@ public:
     // Retained state on the broker, topic -> payload. Tests may seed it with
     // what a previous gateway session left behind.
     std::map<std::string, std::string> retained;
+    // Every successful publish on any topic, in the order the broker got it.
+    std::vector<PublishedMessage> publishLog;
     bool subscribeShouldSucceed = true;
     bool connected_ = false;
 
