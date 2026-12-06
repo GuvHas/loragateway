@@ -883,6 +883,34 @@ static void test_discovery_includes_snr_sensor(void) {
     TEST_ASSERT_EQUAL_STRING("lora_kitchen_snr", doc["uniq_id"].as<const char*>());
 }
 
+// Home Assistant keeps long-term (hourly) statistics only for sensors with a
+// state_class. The unique ids must not change, or HA would create new
+// entities and orphan the existing history.
+static void test_discovery_marks_measurements_for_long_term_statistics(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("kitchen", gateway);
+
+    const char* measured[] = {"t", "h", "v", "r", "snr"};
+    for (const char* suffix : measured) {
+        const MqttMessage* msg = findDiscovery(messages, suffix);
+        TEST_ASSERT_TRUE(msg != nullptr);
+        StaticJsonDocument<1024> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, msg->payload));
+        TEST_ASSERT_EQUAL_STRING("measurement", doc["stat_cla"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING((std::string("lora_kitchen_") + suffix).c_str(),
+                                 doc["uniq_id"].as<const char*>());
+    }
+
+    const char* notMeasured[] = {"boot", "seq", "lb", "err"};
+    for (const char* suffix : notMeasured) {
+        const MqttMessage* msg = findDiscovery(messages, suffix);
+        TEST_ASSERT_TRUE(msg != nullptr);
+        StaticJsonDocument<1024> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, msg->payload));
+        TEST_ASSERT_FALSE(doc.containsKey("stat_cla"));
+    }
+}
+
 static void test_discovery_includes_packet_loss_sensor(void) {
     GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
     std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("kitchen", gateway);
@@ -964,6 +992,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_unknown_snr_and_loss_are_null);
     RUN_TEST(test_discovery_includes_snr_sensor);
     RUN_TEST(test_discovery_includes_packet_loss_sensor);
+    RUN_TEST(test_discovery_marks_measurements_for_long_term_statistics);
     RUN_TEST(test_loss_window_empty_has_no_value);
     RUN_TEST(test_loss_window_consecutive_seq_is_zero_loss);
     RUN_TEST(test_loss_window_counts_seq_gaps);

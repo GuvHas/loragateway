@@ -127,7 +127,11 @@ Error
 Sequence
 SNR (dB, of the node's last packet)
 Packet Loss (%, of the node's last 100 expected packets, from gaps in
-`seq`; starts over when the node reboots)
+`seq`; starts over when the node loses power or is reflashed)
+
+Temperature, Humidity, Battery, Signal and SNR are published with
+`state_class: measurement`, so Home Assistant keeps long-term statistics
+for them beyond the recorder's purge window.
 
 <img width="315" height="248" alt="image" src="https://github.com/user-attachments/assets/a6368658-6185-417a-8bdc-0929e41ba333" />
 

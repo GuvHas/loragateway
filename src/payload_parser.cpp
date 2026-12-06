@@ -607,7 +607,8 @@ MqttMessage buildEntityDiscovery(const std::string& component,
                                   const std::string& entCat = "",
                                   int precision = -1,
                                   const std::string& swVersion = "",
-                                  const std::string& displayName = "") {
+                                  const std::string& displayName = "",
+                                  const std::string& stateClass = "") {
     // stateTopic must exactly match the topic decideRoute() actually
     // publishes readings to (which only guarantees MQTT-safety, not HA's
     // stricter discovery-topic charset) -- so it stays on the plain
@@ -632,6 +633,9 @@ MqttMessage buildEntityDiscovery(const std::string& component,
     doc["avty_t"] = availTopic;
     if (!entCat.empty()) doc["ent_cat"] = entCat;
     if (precision >= 0) doc["sugg_dsp_prec"] = precision;
+    // Home Assistant keeps long-term (hourly) statistics only for sensors
+    // with a state class; without it their history ends at recorder purge.
+    if (!stateClass.empty()) doc["stat_cla"] = stateClass;
 
     JsonObject dev = doc.createNestedObject("dev");
     dev["ids"] = "lora_" + haId;
@@ -677,18 +681,22 @@ std::vector<MqttMessage> buildAutoDiscoveryMessages(const std::string& nodeId,
                                                      const GatewayIdentity& gateway,
                                                      const std::string& swVersion,
                                                      const std::string& displayName) {
+    // Unique ids stay as they were, so Home Assistant updates the existing
+    // entities in place and keeps their recorded history.
+    const std::string kMeasurement = "measurement";
     std::vector<MqttMessage> messages;
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "t", "Temperature",
                                              "{{ value_json.t }}", "°C", "temperature", gateway, "", 1,
-                                             swVersion, displayName));
+                                             swVersion, displayName, kMeasurement));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "h", "Humidity",
                                              "{{ value_json.h }}", "%", "humidity", gateway, "", 0,
-                                             swVersion, displayName));
+                                             swVersion, displayName, kMeasurement));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "v", "Battery",
-                                             "{{ value_json.v }}", "V", "voltage", gateway, "", 2, swVersion, displayName));
+                                             "{{ value_json.v }}", "V", "voltage", gateway, "", 2, swVersion, displayName,
+                                             kMeasurement));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "r", "Signal",
                                              "{{ value_json.rssi }}", "dBm", "signal_strength", gateway, "",
-                                             -1, swVersion, displayName));
+                                             -1, swVersion, displayName, kMeasurement));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "boot", "Boot Count",
                                              "{{ value_json.boot | default(0) }}", "restarts", "",
                                              gateway, "diagnostic", -1, swVersion, displayName));
@@ -704,7 +712,7 @@ std::vector<MqttMessage> buildAutoDiscoveryMessages(const std::string& nodeId,
                                              gateway, "diagnostic", -1, swVersion, displayName));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "snr", "SNR", "{{ value_json.snr }}",
                                              "dB", "signal_strength", gateway, "diagnostic", -1,
-                                             swVersion, displayName));
+                                             swVersion, displayName, kMeasurement));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "loss", "Packet Loss",
                                              "{{ value_json.loss }}", "%", "", gateway, "diagnostic", 1,
                                              swVersion, displayName));

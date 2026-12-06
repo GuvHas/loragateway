@@ -1343,6 +1343,56 @@ static void test_duplicate_does_not_change_loss(void) {
     TEST_ASSERT_TRUE(state.find("\"loss\":0") != std::string::npos);
 }
 
+// loratemp increments "boot" on every deep-sleep wake, not only on a reset,
+// so consecutive packets normally carry a higher boot AND a higher seq. That
+// is the same session: a skipped seq in between must count as lost instead
+// of restarting the window (which always reported 0 %).
+static void test_wake_counter_advance_keeps_loss_window(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    loRa.push(R"({"id":"kitchen","t":22.5,"boot":12,"seq":10})");
+    loRa.push(R"({"id":"kitchen","t":22.6,"boot":15,"seq":13})");  // 11 and 12 lost
+    orchestrator.tick();
+
+    std::string state = lastStateFor(mqtt, "lora/incoming/kitchen");
+    TEST_ASSERT_TRUE(state.find("\"loss\":50") != std::string::npos);
+}
+
+static void test_higher_boot_with_lower_seq_starts_new_loss_window(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    loRa.push(R"({"id":"kitchen","t":22.5,"boot":12,"seq":10})");
+    loRa.push(R"({"id":"kitchen","t":22.6,"boot":15,"seq":13})");
+    // A node whose seq went back while boot went up restarted its counters
+    // (older firmware): kept as before, a new session with a fresh window.
+    loRa.push(R"({"id":"kitchen","t":22.7,"boot":16,"seq":2})");
+    orchestrator.tick();
+
+    std::string state = lastStateFor(mqtt, "lora/incoming/kitchen");
+    TEST_ASSERT_TRUE(state.find("\"t\":22.7") != std::string::npos);
+    TEST_ASSERT_TRUE(state.find("\"loss\":0") != std::string::npos);
+}
+
 static void test_cold_boot_resets_loss(void) {
     FakeWifiRadio wifi;
     wifi.connected_ = true;
@@ -2121,6 +2171,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_loss_reflects_seq_gap);
     RUN_TEST(test_duplicate_does_not_change_loss);
     RUN_TEST(test_cold_boot_resets_loss);
+    RUN_TEST(test_wake_counter_advance_keeps_loss_window);
+    RUN_TEST(test_higher_boot_with_lower_seq_starts_new_loss_window);
     RUN_TEST(test_binary_frame_publishes_same_state_as_json);
     RUN_TEST(test_malformed_binary_frame_forwarded_as_hex);
 
