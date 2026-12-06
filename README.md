@@ -92,7 +92,9 @@ The gateway accepts two packet formats from the
 The first byte decides: `0xC1` is a binary frame, anything else is parsed as
 JSON. Both formats stay supported, so nodes can be reflashed one at a time.
 The byte layout is in [CLAUDE.md](CLAUDE.md#binary-frame-v1). Radio settings
-must match the nodes: 868 MHz, spreading factor 9, CRC on.
+must match the nodes: 868.1 MHz, spreading factor 9, 125 kHz bandwidth,
+coding rate 4/5, 8-symbol preamble, sync word 0x12, CRC on (all in
+`include/radio_profile.h`, matching loratemp's copy).
 
 ## Home Assistant entities
 

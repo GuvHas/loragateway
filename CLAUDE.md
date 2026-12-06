@@ -111,7 +111,12 @@ Nodes have no WiFi and no OTA, so a node in the field runs old firmware until
 someone reflashes it by hand. Contract changes must keep old nodes working, and
 the gateway change ships first.
 
-Radio settings must match on both sides: 868 MHz, spreading factor 9, CRC on.
+Radio settings must match on both sides. They live in
+`include/radio_profile.h` (868.1 MHz, SF9, 125 kHz, CR 4/5, 8-symbol
+preamble, sync word 0x12, CRC on), with a matching copy in loratemp, and
+`test_radio_profile_matches_nodes` pins the values here as loratemp's test
+does there. `setup()` applies every field. A change means flashing the
+gateway and every node in one session.
 
 ## MQTT topics
 

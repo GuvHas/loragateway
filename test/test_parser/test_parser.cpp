@@ -4,6 +4,7 @@
 
 #include <cstring>
 
+#include "radio_profile.h"
 #include "payload_parser.h"
 
 using namespace gateway;
@@ -462,6 +463,18 @@ static void test_build_auto_discovery_messages_fit_longest_display_name(void) {
         TEST_ASSERT_EQUAL_STRING("LoRaGateway", doc["dev"]["via_device"].as<const char*>());
         TEST_ASSERT_TRUE(doc.containsKey("avty_t"));
     }
+}
+
+// The gateway and loratemp must use identical radio settings; loratemp pins
+// the same values in its own test. Change both together.
+static void test_radio_profile_matches_nodes(void) {
+    TEST_ASSERT_EQUAL_INT(868100000L, kRadioProfile.frequencyHz);
+    TEST_ASSERT_EQUAL_INT(9, kRadioProfile.spreadingFactor);
+    TEST_ASSERT_EQUAL_INT(125000L, kRadioProfile.bandwidthHz);
+    TEST_ASSERT_EQUAL_INT(5, kRadioProfile.codingRateDenominator);
+    TEST_ASSERT_EQUAL_INT(8, kRadioProfile.preambleSymbols);
+    TEST_ASSERT_EQUAL_INT(0x12, kRadioProfile.syncWord);
+    TEST_ASSERT_TRUE(kRadioProfile.crc);
 }
 
 static void test_sanitize_node_name(void) {
@@ -1045,6 +1058,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_build_auto_discovery_messages_uses_display_name);
     RUN_TEST(test_build_auto_discovery_messages_fit_longest_display_name);
     RUN_TEST(test_sanitize_node_name);
+    RUN_TEST(test_radio_profile_matches_nodes);
     RUN_TEST(test_build_gateway_status_message);
 
     return UNITY_END();
