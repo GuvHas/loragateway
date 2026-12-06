@@ -179,7 +179,7 @@ to save one byte.
   discovery topic or unique id, and `htmlEscape()` / `urlEncodeComponent()`
   before any web page.
 - **ArduinoJson drops fields silently when a document is full.** Discovery
-  documents use `kDiscoveryJsonCapacity` (832). When a field is added, the test
+  documents use `kDiscoveryJsonCapacity` (1024). When a field is added, the test
   must deserialize the payload and assert on that field.
 - **Leaving a key out does not clear it in Home Assistant.** Home Assistant
   merges device info across the configs that share a device id. Node discovery
