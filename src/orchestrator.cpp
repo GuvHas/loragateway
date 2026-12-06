@@ -141,7 +141,7 @@ void GatewayOrchestrator::begin() {
     nameByNode_ = parseNodeNames(store_.loadNodeNamesCsv());
     unsigned long now = clock_.millis();
     for (const auto& id : allowList_.entries()) {
-        presenceByNode_[id].lastRxMs = now;
+        presenceByNode_[toLowerAscii(id)].lastRxMs = now;
     }
 }
 
@@ -165,7 +165,7 @@ bool GatewayOrchestrator::approveNode(const std::string& id) {
     if (!allowList_.approve(id)) return false;
     store_.saveAllowListCsv(allowList_.toCsv());
     pendingNodes_.erase(id);
-    presenceByNode_[id].lastRxMs = clock_.millis();
+    presenceByNode_[toLowerAscii(id)].lastRxMs = clock_.millis();
     return true;
 }
 
@@ -181,7 +181,7 @@ bool GatewayOrchestrator::removeNode(const std::string& id) {
     // reported under this id.
     swVersionByNode_.erase(id);
     lossByNode_.erase(id);
-    presenceByNode_.erase(id);
+    presenceByNode_.erase(toLowerAscii(id));
     store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
     if (nameByNode_.erase(id) > 0) store_.saveNodeNamesCsv(serializeNodeVersions(nameByNode_));
 
@@ -649,7 +649,7 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
 
 void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSession) {
     unsigned long now = clock_.millis();
-    NodePresence& p = presenceByNode_[reading.id];
+    NodePresence& p = presenceByNode_[toLowerAscii(reading.id)];
     if (sameSession && p.hasSeq && reading.seq > p.lastSeq) {
         // Per seq step, so a lost packet in between does not stretch it.
         unsigned long interval = (now - p.lastRxMs) / (reading.seq - p.lastSeq);
@@ -681,7 +681,7 @@ void GatewayOrchestrator::checkNodeAvailability() {
 }
 
 void GatewayOrchestrator::setNodeAvailability(const std::string& nodeId, bool online) {
-    NodePresence& p = presenceByNode_[nodeId];
+    NodePresence& p = presenceByNode_[toLowerAscii(nodeId)];
     p.state = online ? Availability::Online : Availability::Offline;
     p.needsSend = true;
 }

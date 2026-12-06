@@ -1584,6 +1584,40 @@ static void test_pending_node_has_no_availability(void) {
     TEST_ASSERT_EQUAL_STRING("", rig.mqtt.lastAvailability("lora/incoming/stranger/availability").c_str());
 }
 
+// The allowlist matches ids case-insensitively, and the availability topic
+// is lowercased, so presence must be keyed the same way: an entry approved
+// as "Kitchen" and packets from "kitchen" are one node, not one silent node
+// that goes offline on the topic the reporting one uses (Codex review #35).
+static void test_availability_ignores_id_case(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("Kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    for (uint32_t seq = 10; seq <= 40; ++seq) {
+        clock.set((seq - 10) * 5 * kMin);
+        loRa.push(kitchenPacket(seq));
+        orchestrator.tick();
+    }
+
+    TEST_ASSERT_EQUAL_STRING("online", mqtt.lastAvailability(kKitchenAvail).c_str());
+    for (const auto& msg : mqtt.availability) {
+        TEST_ASSERT_EQUAL_STRING("online", msg.payload.c_str());
+    }
+
+    TEST_ASSERT_TRUE(orchestrator.removeNode("KITCHEN"));
+    clock.set(400 * kMin);
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_STRING("", mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
 static void test_remove_node_clears_retained_availability(void) {
     AvailRig rig;
     rig.packet(10);
@@ -2397,6 +2431,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_approved_node_never_heard_goes_offline);
     RUN_TEST(test_pending_node_has_no_availability);
     RUN_TEST(test_remove_node_clears_retained_availability);
+    RUN_TEST(test_availability_ignores_id_case);
 
     return UNITY_END();
 }

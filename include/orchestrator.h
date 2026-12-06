@@ -213,7 +213,9 @@ private:
     // restarts with the node's power cycle. RAM only.
     std::map<std::string, PacketLossWindow> lossByNode_;
 
-    // Approved node id -> when the gateway last received a fresh (not
+    // Approved node id, lowercased (the allowlist matches ids
+    // case-insensitively and the availability topic is lowercased) -> when
+    // the gateway last received a fresh (not
     // duplicate) LoRa packet from it, which is all its availability is based
     // on: MQTT reconnects and queued messages never refresh it. The report
     // interval is learned per seq from two packets of one session, so a lost
