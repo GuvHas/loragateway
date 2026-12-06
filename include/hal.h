@@ -55,6 +55,8 @@ public:
     // the concrete adapter was configured with. May take as long as the
     // underlying client's own connect timeout; the orchestrator is
     // responsible for not calling this more often than its backoff allows.
+    // Sets the last will ("offline", retained) but does not publish
+    // "online": the orchestrator does that once node availability is out.
     virtual bool connect() = 0;
 
     virtual void disconnect() = 0;

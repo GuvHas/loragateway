@@ -23,7 +23,8 @@ constexpr size_t kSensorJsonCapacity = 512;
 // both the entity name and the device name) pushed 700 over the edge, and
 // node discovery carries "sw" again. test_parser's
 // test_build_auto_discovery_messages_fit_longest_display_name guards it.
-constexpr size_t kDiscoveryJsonCapacity = 832;
+// 1024, not 832: node discovery also lists two availability topics.
+constexpr size_t kDiscoveryJsonCapacity = 1024;
 
 // Falls back to "dev" only if scripts/inject_git_version.py's build flag
 // somehow didn't run (e.g. building outside PlatformIO, or the native test
@@ -523,6 +524,19 @@ std::string availabilityTopic(const std::string& baseTopic) {
     return baseTopic + "/gateway/status";
 }
 
+std::string nodeAvailabilityTopic(const std::string& baseTopic, const std::string& nodeId) {
+    return baseTopic + "/" + toLower(nodeId) + "/availability";
+}
+
+unsigned long nodeOfflineAfterMs(unsigned long intervalMs, bool lowBattery) {
+    const unsigned long kMinute = 60UL * 1000UL;
+    const unsigned long criticalAllowance = 2 * kNodeCriticalSleepMs + 5 * kMinute;
+    if (intervalMs == 0) return criticalAllowance;
+    unsigned long afterMs = 3 * intervalMs + 2 * kMinute;
+    if (lowBattery && afterMs < criticalAllowance) afterMs = criticalAllowance;
+    return afterMs;
+}
+
 std::string gatewayCommandTopic(const std::string& baseTopic, const std::string& commandName) {
     return baseTopic + "/gateway/command/" + commandName;
 }
@@ -630,7 +644,6 @@ MqttMessage buildEntityDiscovery(const std::string& component,
     if (!unit.empty()) doc["unit_of_meas"] = unit;
     if (!devClass.empty()) doc["dev_cla"] = devClass;
     doc["uniq_id"] = "lora_" + haId + "_" + suffix;
-    doc["avty_t"] = availTopic;
     if (!entCat.empty()) doc["ent_cat"] = entCat;
     if (precision >= 0) doc["sugg_dsp_prec"] = precision;
     // Home Assistant keeps long-term (hourly) statistics only for sensors
@@ -668,6 +681,13 @@ MqttMessage buildEntityDiscovery(const std::string& component,
     } else {
         dev["sw"] = nullptr;
     }
+
+    // Available only while both the gateway (its MQTT last will) and the
+    // node (from LoRa receive times, see GatewayOrchestrator) are online.
+    JsonArray avty = doc.createNestedArray("avty");
+    avty.createNestedObject()["t"] = availTopic;
+    avty.createNestedObject()["t"] = nodeAvailabilityTopic(gateway.baseTopic, nodeId);
+    doc["avty_mode"] = "all";
 
     MqttMessage msg;
     msg.topic = "homeassistant/" + component + "/lora_" + haId + "_" + suffix + "/config";
