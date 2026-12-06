@@ -14,6 +14,7 @@
 #include "hal_esp32.h"
 #include "orchestrator.h"
 #include "payload_parser.h"
+#include "radio_profile.h"
 
 // ==========================================
 //        HARDWARE PINS (TTGO LoRa32 V2.1)
@@ -24,8 +25,8 @@
 #define SS_PIN   18
 #define RST_PIN  23
 #define DI0_PIN  26
-#define BAND 868E6
-#define LORA_SF  9   // Must match sender spreading factor (7-12)
+// Frequency, spreading factor and the other radio settings are in
+// include/radio_profile.h, shared with loratemp.
 
 // ==========================================
 //              TIMING CONSTANTS
@@ -524,14 +525,24 @@ void setup() {
 
   SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, SS_PIN);
   LoRa.setPins(SS_PIN, RST_PIN, DI0_PIN);
-  if (!LoRa.begin(BAND)) {
+  if (!LoRa.begin(kRadioProfile.frequencyHz)) {
     Serial.println("LoRa Failed!");
     display.drawString(0, 15, "LoRa Hardware Fail!");
     display.display();
     while (1) delay(1000);
   }
-  LoRa.setSpreadingFactor(LORA_SF);
-  LoRa.enableCrc();
+  // Every setting applied explicitly rather than left to library defaults,
+  // so the gateway matches the nodes' radio_profile.h exactly.
+  LoRa.setSpreadingFactor(kRadioProfile.spreadingFactor);
+  LoRa.setSignalBandwidth(kRadioProfile.bandwidthHz);
+  LoRa.setCodingRate4(kRadioProfile.codingRateDenominator);
+  LoRa.setPreambleLength(kRadioProfile.preambleSymbols);
+  LoRa.setSyncWord(kRadioProfile.syncWord);
+  if (kRadioProfile.crc) {
+    LoRa.enableCrc();
+  } else {
+    LoRa.disableCrc();
+  }
 
   // Switches from polling LoRa.parsePacket() (once per loop() iteration) to
   // an interrupt-driven receive via the SX1276's DIO0 pin, so a packet
