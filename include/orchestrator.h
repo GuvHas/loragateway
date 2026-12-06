@@ -153,7 +153,8 @@ private:
     void handleWifiDown();
     void attemptWifiReconnect();
     void requestRestart(const std::string& reason);
-    void attemptMqttReconnect();
+    // True when this call connected (and so already sent availability).
+    bool attemptMqttReconnect();
     bool subscribeToCommands();
     void flushQueue();
     void ingestLoRaPacket();

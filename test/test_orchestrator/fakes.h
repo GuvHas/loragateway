@@ -5,7 +5,6 @@
 
 #include <deque>
 #include <map>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -74,7 +73,17 @@ public:
 
     bool publish(const std::string& topic, const std::string& payload, bool retain) override {
         if (!connected_ || !publishShouldSucceed) return false;
-        if (failPublishTopics.count(topic)) return false;
+        auto fail = failNextPublishes.find(topic);
+        if (fail != failNextPublishes.end() && fail->second > 0) {
+            fail->second--;
+            return false;
+        }
+        // What the broker holds for each retained topic. An empty retained
+        // payload clears it, as on a real broker.
+        if (retain) {
+            if (payload.empty()) retained.erase(topic);
+            else retained[topic] = payload;
+        }
         // Availability ("<base>/<id>/availability") is recorded on its own, so the many tests that count readings and discovery
         // messages in `published` don't depend on it.
         // The gateway's own "<base>/gateway/status" goes there too, so tests
@@ -118,7 +127,11 @@ public:
     // Test controls
     bool connectShouldSucceed = true;
     bool publishShouldSucceed = true;
-    std::set<std::string> failPublishTopics;  // publishes to these fail while connected
+    // The next N publishes to a topic fail while the connection stays up.
+    std::map<std::string, int> failNextPublishes;
+    // Retained state on the broker, topic -> payload. Tests may seed it with
+    // what a previous gateway session left behind.
+    std::map<std::string, std::string> retained;
     bool subscribeShouldSucceed = true;
     bool connected_ = false;
 
