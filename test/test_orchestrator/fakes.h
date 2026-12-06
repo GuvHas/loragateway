@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,7 @@ public:
 
     bool publish(const std::string& topic, const std::string& payload, bool retain) override {
         if (!connected_ || !publishShouldSucceed) return false;
+        if (failPublishTopics.count(topic)) return false;
         // Availability ("<base>/<id>/availability") is recorded on its own, so the many tests that count readings and discovery
         // messages in `published` don't depend on it.
         // The gateway's own "<base>/gateway/status" goes there too, so tests
@@ -116,6 +118,7 @@ public:
     // Test controls
     bool connectShouldSucceed = true;
     bool publishShouldSucceed = true;
+    std::set<std::string> failPublishTopics;  // publishes to these fail while connected
     bool subscribeShouldSucceed = true;
     bool connected_ = false;
 

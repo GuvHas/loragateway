@@ -357,7 +357,10 @@ void GatewayOrchestrator::attemptMqttReconnect() {
         // and only then the gateway's own "online": with avty_mode all, Home
         // Assistant would otherwise briefly combine a node's stale retained
         // "online" with the gateway's. Availability is computed from receive
-        // times, so a reconnect never makes a silent node look fresh.
+        // times, so a reconnect never makes a silent node look fresh. Expiry
+        // is recomputed first, so a node that went silent while the broker
+        // was away is not sent its cached "online".
+        markExpiredNodes();
         for (auto& entry : presenceByNode_) {
             if (entry.second.state != Availability::Unknown) entry.second.needsSend = true;
         }
@@ -680,6 +683,12 @@ void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSe
 }
 
 void GatewayOrchestrator::checkNodeAvailability() {
+    markExpiredNodes();
+    sendNodeAvailability();
+    sendGatewayOnline();
+}
+
+void GatewayOrchestrator::markExpiredNodes() {
     unsigned long now = clock_.millis();
     for (auto& entry : presenceByNode_) {
         NodePresence& p = entry.second;
@@ -688,8 +697,6 @@ void GatewayOrchestrator::checkNodeAvailability() {
             setNodeAvailability(entry.first, false);
         }
     }
-    sendNodeAvailability();
-    sendGatewayOnline();
 }
 
 void GatewayOrchestrator::sendNodeAvailability() {
@@ -706,6 +713,11 @@ void GatewayOrchestrator::sendNodeAvailability() {
 
 void GatewayOrchestrator::sendGatewayOnline() {
     if (!gatewayOnlinePending_ || !online()) return;
+    // Wait until every node's availability is out: a node whose write failed
+    // may still hold a stale retained "online" on the broker.
+    for (const auto& entry : presenceByNode_) {
+        if (entry.second.needsSend) return;
+    }
     if (mqtt_.publish(availabilityTopic(baseTopic_), "online", true)) gatewayOnlinePending_ = false;
 }
 

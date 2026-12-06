@@ -175,7 +175,10 @@ to save one byte.
 - On every MQTT connect the nodes' availability goes out first, then the
   queue, then the gateway's own retained `online` (`sendGatewayOnline()`;
   `connect()` only sets the last will). Otherwise HA could briefly combine a
-  dead node's stale `online` with the gateway's.
+  dead node's stale `online` with the gateway's. Expiry is recomputed before
+  that resend, and the gateway's `online` stays pending until every node's
+  availability write has succeeded; a failed write is retried on the next
+  tick.
 - RAM only. Removing a node clears its retained availability.
 
 ## Rules that exist because something broke

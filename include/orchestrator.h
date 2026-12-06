@@ -167,6 +167,7 @@ private:
     // Per-node availability (see NodePresence below).
     void notePresence(const SensorReading& reading, bool sameSession);
     void checkNodeAvailability();
+    void markExpiredNodes();
     void setNodeAvailability(const std::string& nodeId, bool online);
     void sendNodeAvailability();
     // Publishes the gateway's retained "online" (its last will is "offline")
