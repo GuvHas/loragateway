@@ -4,6 +4,7 @@
 
 #include <cstring>
 
+#include "radio_profile.h"
 #include "payload_parser.h"
 
 using namespace gateway;
@@ -496,6 +497,18 @@ static void test_node_offline_after_allows_for_missed_reports_and_critical_sleep
     // Low battery: never less than the critical-sleep allowance.
     TEST_ASSERT_EQUAL_UINT32(125 * min, nodeOfflineAfterMs(5 * min, true));
     TEST_ASSERT_EQUAL_UINT32(182 * min, nodeOfflineAfterMs(60 * min, true));
+}
+
+// The gateway and loratemp must use identical radio settings; loratemp pins
+// the same values in its own test. Change both together.
+static void test_radio_profile_matches_nodes(void) {
+    TEST_ASSERT_EQUAL_INT(868100000L, kRadioProfile.frequencyHz);
+    TEST_ASSERT_EQUAL_INT(9, kRadioProfile.spreadingFactor);
+    TEST_ASSERT_EQUAL_INT(125000L, kRadioProfile.bandwidthHz);
+    TEST_ASSERT_EQUAL_INT(5, kRadioProfile.codingRateDenominator);
+    TEST_ASSERT_EQUAL_INT(8, kRadioProfile.preambleSymbols);
+    TEST_ASSERT_EQUAL_INT(0x12, kRadioProfile.syncWord);
+    TEST_ASSERT_TRUE(kRadioProfile.crc);
 }
 
 static void test_sanitize_node_name(void) {
@@ -1110,6 +1123,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_sanitize_node_name);
     RUN_TEST(test_node_discovery_uses_gateway_and_node_availability);
     RUN_TEST(test_node_offline_after_allows_for_missed_reports_and_critical_sleep);
+    RUN_TEST(test_radio_profile_matches_nodes);
     RUN_TEST(test_build_gateway_status_message);
 
     return UNITY_END();
