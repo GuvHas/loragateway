@@ -460,8 +460,42 @@ static void test_build_auto_discovery_messages_fit_longest_display_name(void) {
         TEST_ASSERT_EQUAL_STRING(longName.c_str(), doc["dev"]["name"].as<const char*>());
         TEST_ASSERT_EQUAL_STRING("fde884a", doc["dev"]["sw"].as<const char*>());
         TEST_ASSERT_EQUAL_STRING("LoRaGateway", doc["dev"]["via_device"].as<const char*>());
-        TEST_ASSERT_TRUE(doc.containsKey("avty_t"));
+        // Availability fields are added last, so a full document would drop
+        // them first.
+        TEST_ASSERT_EQUAL_STRING("all", doc["avty_mode"].as<const char*>());
+        TEST_ASSERT_EQUAL_UINT32(2, doc["avty"].size());
     }
+}
+
+// Every node entity is available only while both the gateway (its MQTT last
+// will) and the node (reported by the gateway from LoRa receive times) are.
+static void test_node_discovery_uses_gateway_and_node_availability(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("Kitchen", gateway);
+    TEST_ASSERT_EQUAL_STRING("lora/incoming/kitchen/availability",
+                             nodeAvailabilityTopic("lora/incoming", "Kitchen").c_str());
+
+    for (const auto& msg : messages) {
+        StaticJsonDocument<1536> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, msg.payload));
+        TEST_ASSERT_FALSE(doc.containsKey("avty_t"));
+        TEST_ASSERT_EQUAL_STRING("all", doc["avty_mode"].as<const char*>());
+        TEST_ASSERT_EQUAL_UINT32(2, doc["avty"].size());
+        TEST_ASSERT_EQUAL_STRING("lora/incoming/gateway/status", doc["avty"][0]["t"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING("lora/incoming/kitchen/availability", doc["avty"][1]["t"].as<const char*>());
+    }
+}
+
+static void test_node_offline_after_allows_for_missed_reports_and_critical_sleep(void) {
+    const unsigned long min = 60UL * 1000UL;
+    // Unknown interval: 2 x 60 min critical sleep + 5 min.
+    TEST_ASSERT_EQUAL_UINT32(125 * min, nodeOfflineAfterMs(0, false));
+    // Known interval: 3 missed reports + 2 min.
+    TEST_ASSERT_EQUAL_UINT32(17 * min, nodeOfflineAfterMs(5 * min, false));
+    TEST_ASSERT_EQUAL_UINT32(182 * min, nodeOfflineAfterMs(60 * min, false));
+    // Low battery: never less than the critical-sleep allowance.
+    TEST_ASSERT_EQUAL_UINT32(125 * min, nodeOfflineAfterMs(5 * min, true));
+    TEST_ASSERT_EQUAL_UINT32(182 * min, nodeOfflineAfterMs(60 * min, true));
 }
 
 static void test_sanitize_node_name(void) {
@@ -553,7 +587,7 @@ static void test_build_auto_discovery_messages_sanitizes_ha_illegal_characters(v
         TEST_ASSERT_TRUE(isHaDiscoveryTopicSafe(msg.topic));
     }
 
-    StaticJsonDocument<1024> doc;
+    StaticJsonDocument<1536> doc;
     DeserializationError err = deserializeJson(doc, messages[0].payload);
     TEST_ASSERT_FALSE(err);
     std::string uniqId = doc["uniq_id"].as<const char*>();
@@ -1074,6 +1108,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_build_auto_discovery_messages_uses_display_name);
     RUN_TEST(test_build_auto_discovery_messages_fit_longest_display_name);
     RUN_TEST(test_sanitize_node_name);
+    RUN_TEST(test_node_discovery_uses_gateway_and_node_availability);
+    RUN_TEST(test_node_offline_after_allows_for_missed_reports_and_critical_sleep);
     RUN_TEST(test_build_gateway_status_message);
 
     return UNITY_END();

@@ -73,8 +73,24 @@ public:
 
     bool publish(const std::string& topic, const std::string& payload, bool retain) override {
         if (!connected_ || !publishShouldSucceed) return false;
-        published.push_back(PublishedMessage{topic, payload, retain});
+        // Per-node availability ("<base>/<id>/availability") is recorded on
+        // its own, so the many tests that count readings and discovery
+        // messages in `published` don't depend on it.
+        const std::string kAvailSuffix = "/availability";
+        bool isAvailability = topic.size() > kAvailSuffix.size() &&
+                              topic.compare(topic.size() - kAvailSuffix.size(), kAvailSuffix.size(),
+                                            kAvailSuffix) == 0;
+        (isAvailability ? availability : published).push_back(PublishedMessage{topic, payload, retain});
         return true;
+    }
+
+    // Test helper: the payload of the last availability message on `topic`,
+    // or "" if none was published.
+    std::string lastAvailability(const std::string& topic) const {
+        for (auto it = availability.rbegin(); it != availability.rend(); ++it) {
+            if (it->topic == topic) return it->payload;
+        }
+        return "";
     }
 
     bool subscribe(const std::string& topic, gateway::IMqttClient::MessageCallback callback) override {
@@ -106,6 +122,7 @@ public:
     int disconnectCalls = 0;
     int loopCalls = 0;
     std::vector<PublishedMessage> published;
+    std::vector<PublishedMessage> availability;  // per-node availability only
     std::vector<std::string> subscribeCalls;
 
     // Test helper: how many subscribe() calls named exactly `topic`.

@@ -164,6 +164,10 @@ private:
     // Publishes the node's full discovery set with its current sw version
     // and friendly name.
     void publishNodeDiscovery(const std::string& nodeId);
+    // Per-node availability (see NodePresence below).
+    void notePresence(const SensorReading& reading, bool sameSession);
+    void checkNodeAvailability();
+    void setNodeAvailability(const std::string& nodeId, bool online);
     // Republishes discovery for an already-discovered node now, or after
     // its in-flight batch completes (see pendingRediscovery_). A node not
     // yet discovered picks up the change on its first discovery anyway.
@@ -208,6 +212,29 @@ private:
     // watermark restarts (first sighting, new boot session), because seq
     // restarts with the node's power cycle. RAM only.
     std::map<std::string, PacketLossWindow> lossByNode_;
+
+    // Approved node id -> when the gateway last received a fresh (not
+    // duplicate) LoRa packet from it, which is all its availability is based
+    // on: MQTT reconnects and queued messages never refresh it. The report
+    // interval is learned per seq from two packets of one session, so a lost
+    // packet in between does not stretch it. Nodes on the allowlist start
+    // with lastRxMs = begin() time and an unknown interval, so one that is
+    // never heard after a gateway restart still goes offline. RAM only.
+    enum class Availability { Unknown, Online, Offline };
+    struct NodePresence {
+        unsigned long lastRxMs = 0;
+        uint32_t lastSeq = 0;
+        bool hasSeq = false;
+        unsigned long intervalMs = 0;  // 0 = not known yet
+        bool lowBattery = false;
+        Availability state = Availability::Unknown;
+        // Not yet delivered to MQTT. Availability is state, not an event, so
+        // it is not put in the store-and-forward queue (where it would take
+        // room from readings): the current value is sent once online, after
+        // the queue, and again after every reconnect.
+        bool needsSend = false;
+    };
+    std::map<std::string, NodePresence> presenceByNode_;
 
     // Node id -> last "sw" value that node actually reported (see
     // SensorReading::swVersion). A node only sends "sw" on its cold-boot

@@ -121,7 +121,8 @@ Radio settings must match on both sides: 868 MHz, spreading factor 9, CRC on.
 | --- | --- | --- |
 | `<base>/<node id, lowercased>` | yes | Node reading plus `rssi`, `snr` and `loss` (see below) |
 | `<base>` | no | Raw bytes of a JSON packet that failed to parse, or lowercase hex of a bad binary frame |
-| `<base>/gateway/status` | yes | `online` or `offline` (last will). Availability topic for every entity. |
+| `<base>/<node id, lowercased>/availability` | yes | `online` or `offline` for that node, from LoRa receive times (see below) |
+| `<base>/gateway/status` | yes | `online` or `offline` (last will). Availability topic for every entity; node entities also need their node's topic (`avty_mode: all`). |
 | `<base>/gateway/state` | yes | Gateway diagnostics JSON |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
@@ -154,6 +155,22 @@ to save one byte.
 - The node increments `seq` once per wake, after its radio starts, and its
   retries reuse it. A wake whose radio fails to start is therefore not counted
   as lost; a wake whose sends all time out is.
+
+### Node availability
+
+- A node is `online` from its first fresh packet (approved, not a
+  duplicate) and `offline` once it has been silent longer than
+  `nodeOfflineAfterMs()`: 3 report intervals plus 2 min, or 2 x 60 min
+  (loratemp's critical-battery sleep) plus 5 min while the interval is not
+  known yet or the node's last packet had `lb` set.
+- The interval is learned per `seq` step from two packets of one session, so
+  a lost packet does not stretch it.
+- Only a fresh LoRa packet refreshes a node. MQTT reconnects resend each
+  node's current value, and availability is not put in the offline queue,
+  so neither can make a silent node look alive.
+- Approved nodes start with the gateway's boot time as their last packet,
+  so a node that never reports after a gateway restart still goes offline.
+  RAM only. Removing a node clears its retained availability.
 
 ## Rules that exist because something broke
 

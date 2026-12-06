@@ -1415,6 +1415,188 @@ static void test_cold_boot_resets_loss(void) {
     TEST_ASSERT_TRUE(state.find("\"loss\":0") != std::string::npos);
 }
 
+
+// ---------------------------------------------------------------------
+// Per-node availability: online on a fresh LoRa packet, offline after the
+// node has missed several reports. Only a new (non-duplicate) packet counts
+// as fresh; MQTT reconnects and queued messages never do.
+// ---------------------------------------------------------------------
+
+static const char* kKitchenAvail = "lora/incoming/kitchen/availability";
+static const unsigned long kMin = 60UL * 1000UL;
+
+static std::string kitchenPacket(uint32_t seq, int lb = 0) {
+    return std::string(R"({"id":"kitchen","t":22.5,"boot":)") + std::to_string(100 + seq) +
+           R"(,"seq":)" + std::to_string(seq) + R"(,"lb":)" + std::to_string(lb) + "}";
+}
+
+struct AvailRig {
+    FakeWifiRadio wifi;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    FakeStore store{"kitchen"};
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator{wifi, loRa, mqtt, store, display, clock,
+                                              "LoRaGateway", "lora/incoming"};
+    AvailRig() {
+        wifi.connected_ = true;
+        mqtt.connected_ = true;
+        orchestrator.begin();
+    }
+    void packet(uint32_t seq, int lb = 0) {
+        loRa.push(kitchenPacket(seq, lb));
+        orchestrator.tick();
+    }
+    void at(unsigned long ms) {
+        clock.set(ms);
+        orchestrator.tick();
+    }
+};
+
+static void test_node_availability_goes_online_on_fresh_packet(void) {
+    AvailRig rig;
+    rig.packet(10);
+
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+    TEST_ASSERT_TRUE(rig.mqtt.availability.back().retain);
+    TEST_ASSERT_EQUAL_UINT32(1, rig.mqtt.availability.size());
+
+    rig.clock.set(5 * kMin);
+    rig.packet(11);
+    TEST_ASSERT_EQUAL_UINT32(1, rig.mqtt.availability.size());  // no repeat while online
+}
+
+static void test_node_goes_offline_after_three_missed_reports(void) {
+    AvailRig rig;
+    rig.packet(10);
+    rig.clock.set(5 * kMin);
+    rig.packet(11);  // learned interval: 5 min
+
+    rig.at(5 * kMin + 17 * kMin);  // 3 x 5 min + 2 min margin, not yet past
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+
+    rig.at(5 * kMin + 17 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+    TEST_ASSERT_TRUE(rig.mqtt.availability.back().retain);
+
+    rig.clock.set(40 * kMin);
+    rig.packet(12);
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+static void test_interval_is_learned_per_seq_so_a_lost_packet_does_not_stretch_it(void) {
+    AvailRig rig;
+    rig.packet(10);
+    rig.clock.set(10 * kMin);
+    rig.packet(12);  // seq 11 lost: still a 5 min interval
+
+    rig.at(10 * kMin + 17 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+// A node below its low-battery threshold may drop into loratemp's 60 min
+// critical-battery sleep at any wake, so it gets 2 x 60 min + 5 min.
+static void test_low_battery_node_gets_critical_sleep_allowance(void) {
+    AvailRig rig;
+    rig.packet(10, 1);
+    rig.clock.set(5 * kMin);
+    rig.packet(11, 1);
+
+    rig.at(5 * kMin + 125 * kMin);
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+
+    rig.at(5 * kMin + 125 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+// Until two packets of one session give an interval (a new node, or after a
+// gateway restart), the critical-sleep allowance applies.
+static void test_unknown_interval_uses_critical_sleep_allowance(void) {
+    AvailRig rig;
+    rig.packet(10);
+
+    rig.at(125 * kMin);
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+    rig.at(125 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+static void test_duplicate_packet_does_not_refresh_availability(void) {
+    AvailRig rig;
+    rig.packet(10);
+    rig.clock.set(5 * kMin);
+    rig.packet(11);
+
+    rig.clock.set(20 * kMin);
+    rig.packet(11);  // retransmission of seq 11: not fresh
+
+    rig.at(5 * kMin + 17 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+// The node went silent while MQTT was down. Reconnecting and flushing the
+// queue must leave it offline, not report it online again.
+static void test_mqtt_reconnect_does_not_make_silent_node_online(void) {
+    AvailRig rig;
+    rig.packet(10);
+    rig.clock.set(5 * kMin);
+    rig.packet(11);
+
+    rig.mqtt.connected_ = false;
+    rig.mqtt.connectShouldSucceed = false;
+    rig.at(60 * kMin);  // offline is decided (and queued) while disconnected
+
+    rig.mqtt.connectShouldSucceed = true;
+    rig.at(61 * kMin);
+    TEST_ASSERT_TRUE(rig.mqtt.connected_);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+// After a reconnect every tracked node's current availability is published
+// again, so a message dropped from a full queue cannot leave HA stale.
+static void test_mqtt_reconnect_republishes_current_availability(void) {
+    AvailRig rig;
+    rig.packet(10);
+    rig.mqtt.availability.clear();
+
+    rig.mqtt.connected_ = false;
+    rig.at(1 * kMin);
+    TEST_ASSERT_TRUE(rig.mqtt.connected_);
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+// An approved node that is never heard from after a gateway (re)start is
+// reported offline once the default allowance passes.
+static void test_approved_node_never_heard_goes_offline(void) {
+    AvailRig rig;
+    rig.at(125 * kMin);
+    TEST_ASSERT_EQUAL_UINT32(0, rig.mqtt.availability.size());
+    rig.at(125 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+static void test_pending_node_has_no_availability(void) {
+    AvailRig rig;
+    rig.loRa.push(R"({"id":"stranger","t":1.0,"boot":1,"seq":1})");
+    rig.orchestrator.tick();
+    rig.at(300 * kMin);
+    TEST_ASSERT_EQUAL_STRING("", rig.mqtt.lastAvailability("lora/incoming/stranger/availability").c_str());
+}
+
+static void test_remove_node_clears_retained_availability(void) {
+    AvailRig rig;
+    rig.packet(10);
+    TEST_ASSERT_TRUE(rig.orchestrator.removeNode("kitchen"));
+
+    TEST_ASSERT_EQUAL_STRING(kKitchenAvail, rig.mqtt.availability.back().topic.c_str());
+    TEST_ASSERT_EQUAL_STRING("", rig.mqtt.availability.back().payload.c_str());
+    TEST_ASSERT_TRUE(rig.mqtt.availability.back().retain);
+
+    rig.at(300 * kMin);  // no longer tracked: no offline afterwards
+    TEST_ASSERT_EQUAL_STRING("", rig.mqtt.availability.back().payload.c_str());
+}
+
 // ---------------------------------------------------------------------
 // Queue overrun: drop oldest once the bound is exceeded, and count it.
 // ---------------------------------------------------------------------
@@ -2204,6 +2386,17 @@ int main(int argc, char** argv) {
     RUN_TEST(test_subscribes_to_home_assistant_status);
     RUN_TEST(test_home_assistant_online_triggers_rediscovery);
     RUN_TEST(test_home_assistant_offline_is_ignored);
+    RUN_TEST(test_node_availability_goes_online_on_fresh_packet);
+    RUN_TEST(test_node_goes_offline_after_three_missed_reports);
+    RUN_TEST(test_interval_is_learned_per_seq_so_a_lost_packet_does_not_stretch_it);
+    RUN_TEST(test_low_battery_node_gets_critical_sleep_allowance);
+    RUN_TEST(test_unknown_interval_uses_critical_sleep_allowance);
+    RUN_TEST(test_duplicate_packet_does_not_refresh_availability);
+    RUN_TEST(test_mqtt_reconnect_does_not_make_silent_node_online);
+    RUN_TEST(test_mqtt_reconnect_republishes_current_availability);
+    RUN_TEST(test_approved_node_never_heard_goes_offline);
+    RUN_TEST(test_pending_node_has_no_availability);
+    RUN_TEST(test_remove_node_clears_retained_availability);
 
     return UNITY_END();
 }

@@ -139,6 +139,10 @@ void GatewayOrchestrator::begin() {
     allowList_ = AllowList(store_.loadAllowListCsv());
     swVersionByNode_ = parseNodeVersions(store_.loadNodeVersionsCsv());
     nameByNode_ = parseNodeNames(store_.loadNodeNamesCsv());
+    unsigned long now = clock_.millis();
+    for (const auto& id : allowList_.entries()) {
+        presenceByNode_[id].lastRxMs = now;
+    }
 }
 
 void GatewayOrchestrator::setIdentity(const std::string& deviceName, const std::string& baseTopic) {
@@ -161,6 +165,7 @@ bool GatewayOrchestrator::approveNode(const std::string& id) {
     if (!allowList_.approve(id)) return false;
     store_.saveAllowListCsv(allowList_.toCsv());
     pendingNodes_.erase(id);
+    presenceByNode_[id].lastRxMs = clock_.millis();
     return true;
 }
 
@@ -176,6 +181,7 @@ bool GatewayOrchestrator::removeNode(const std::string& id) {
     // reported under this id.
     swVersionByNode_.erase(id);
     lossByNode_.erase(id);
+    presenceByNode_.erase(id);
     store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
     if (nameByNode_.erase(id) > 0) store_.saveNodeNamesCsv(serializeNodeVersions(nameByNode_));
 
@@ -189,6 +195,8 @@ bool GatewayOrchestrator::removeNode(const std::string& id) {
     // standard MQTT idiom for asking the broker to delete a retained
     // message.
     enqueueOrPublish(MqttMessage{baseTopic_ + "/" + toLowerAscii(id), ""}, true);
+    // Same for its availability, so HA does not keep a stale online/offline.
+    enqueueOrPublish(MqttMessage{nodeAvailabilityTopic(baseTopic_, id), ""}, true);
     return true;
 }
 
@@ -265,6 +273,7 @@ void GatewayOrchestrator::tick() {
         handleWifiDown();
     }
     ingestLoRaPacket();
+    checkNodeAvailability();
 }
 
 void GatewayOrchestrator::handleWifiDown() {
@@ -339,6 +348,12 @@ void GatewayOrchestrator::attemptMqttReconnect() {
         // particular attempt fails without the connection itself dropping.
         subscribeToCommands();
         flushQueue();
+        // Resend every node's current availability (sent at the end of this
+        // tick, after the queue). It is computed from receive times, so a
+        // reconnect never makes a silent node look fresh.
+        for (auto& entry : presenceByNode_) {
+            if (entry.second.state != Availability::Unknown) entry.second.needsSend = true;
+        }
     }
 }
 
@@ -567,6 +582,7 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     // (see SensorReading::hasSeq), which would otherwise make every packet
     // after this node's first look like a duplicate of (0, 0) forever.
     bool isDuplicate = false;
+    bool sameSession = false;
     if (reading.hasSeq) {
         auto seenIt = lastSeenByNode_.find(reading.id);
         if (seenIt == lastSeenByNode_.end()) {
@@ -579,6 +595,7 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
             // deep-sleep wake, not only on a reset, so a newer packet in the
             // same session has both counters higher. Keep the loss window, so
             // a skipped seq in between counts as lost.
+            sameSession = true;
             seenIt->second = LastSeen{reading.bootCount, reading.seq};
             lossByNode_[reading.id].received(reading.seq);
         } else if (reading.bootCount > seenIt->second.bootCount ||
@@ -590,6 +607,7 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
             window.reset();
             window.received(reading.seq);
         } else if (reading.bootCount == seenIt->second.bootCount && reading.seq > seenIt->second.seq) {
+            sameSession = true;
             seenIt->second.seq = reading.seq;
             lossByNode_[reading.id].received(reading.seq);
         } else {
@@ -600,6 +618,7 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
         }
     }
     if (isDuplicate) return;
+    notePresence(reading, sameSession);
 
     LinkQuality link;
     link.rssi = packet.rssi;
@@ -626,6 +645,45 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     // of what was published in between.
     enqueueOrPublish(stateMsg, true);
     display_.showLines(buildForwardedSummary(reading, route.topic));
+}
+
+void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSession) {
+    unsigned long now = clock_.millis();
+    NodePresence& p = presenceByNode_[reading.id];
+    if (sameSession && p.hasSeq && reading.seq > p.lastSeq) {
+        // Per seq step, so a lost packet in between does not stretch it.
+        unsigned long interval = (now - p.lastRxMs) / (reading.seq - p.lastSeq);
+        if (interval > 0) p.intervalMs = interval;
+    }
+    p.lastRxMs = now;
+    p.lastSeq = reading.seq;
+    p.hasSeq = reading.hasSeq;
+    p.lowBattery = reading.lowBattery;
+    if (p.state != Availability::Online) setNodeAvailability(reading.id, true);
+}
+
+void GatewayOrchestrator::checkNodeAvailability() {
+    unsigned long now = clock_.millis();
+    for (auto& entry : presenceByNode_) {
+        NodePresence& p = entry.second;
+        if (p.state != Availability::Offline &&
+            now - p.lastRxMs > nodeOfflineAfterMs(p.intervalMs, p.lowBattery)) {
+            setNodeAvailability(entry.first, false);
+        }
+        if (p.needsSend && online()) {
+            bool isOnline = p.state == Availability::Online;
+            if (mqtt_.publish(nodeAvailabilityTopic(baseTopic_, entry.first), isOnline ? "online" : "offline",
+                              true)) {
+                p.needsSend = false;
+            }
+        }
+    }
+}
+
+void GatewayOrchestrator::setNodeAvailability(const std::string& nodeId, bool online) {
+    NodePresence& p = presenceByNode_[nodeId];
+    p.state = online ? Availability::Online : Availability::Offline;
+    p.needsSend = true;
 }
 
 } // namespace gateway
