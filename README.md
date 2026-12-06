@@ -123,13 +123,24 @@ Temperature is published to 0.1 °C and humidity in whole percent.
 Temperature/Humidity go `unknown` in Home Assistant (rather than showing a
 stale or garbage value) whenever the sensor node reports a failed DHT read.
 
+A node's entities go `unavailable` when the gateway has not received a
+packet from it for 3 report intervals plus 2 minutes (2 hours 5 minutes
+while its battery is low, or before the gateway has seen two packets from
+it, since a node on a critical battery sleeps 60 minutes), and come back
+with its next packet. After the gateway restarts, nodes show unavailable
+until their next packet.
+
 ### Diagnostic (per node)
 Boot Count
 Error
 Sequence
 SNR (dB, of the node's last packet)
 Packet Loss (%, of the node's last 100 expected packets, from gaps in
-`seq`; starts over when the node reboots)
+`seq`; starts over when the node loses power or is reflashed)
+
+Temperature, Humidity, Battery, Signal and SNR are published with
+`state_class: measurement`, so Home Assistant keeps long-term statistics
+for them beyond the recorder's purge window.
 
 <img width="315" height="248" alt="image" src="https://github.com/user-attachments/assets/a6368658-6185-417a-8bdc-0929e41ba333" />
 

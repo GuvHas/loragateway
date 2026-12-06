@@ -126,7 +126,8 @@ gateway and every node in one session.
 | --- | --- | --- |
 | `<base>/<node id, lowercased>` | yes | Node reading plus `rssi`, `snr` and `loss` (see below) |
 | `<base>` | no | Raw bytes of a JSON packet that failed to parse, or lowercase hex of a bad binary frame |
-| `<base>/gateway/status` | yes | `online` or `offline` (last will). Availability topic for every entity. |
+| `<base>/<node id, lowercased>/availability` | yes | `online` or `offline` for that node, from LoRa receive times (see below) |
+| `<base>/gateway/status` | yes | `online` (published after node availability on each connect) or `offline` (last will). Availability topic for every entity; node entities also need their node's topic (`avty_mode: all`). |
 | `<base>/gateway/state` | yes | Gateway diagnostics JSON |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
@@ -149,13 +150,41 @@ to save one byte.
 - `loss` is the percentage of the node's last 100 expected packets that never
   arrived, worked out from gaps in `seq` (`PacketLossWindow`, one per node).
   It starts over whenever the deduplication watermark resets (first sighting,
-  higher `boot`, `boot == 1`), because `seq` restarts with the node. It is
+  `boot == 1`, or a higher `boot` whose `seq` did not go up), because `seq`
+  restarts with the node. loratemp increments `boot` on every deep-sleep
+  wake, so a higher `boot` with a higher `seq` is the same session and keeps
+  the window; resetting there made the loss read 0 % (fixed in 2026-12). It is
   `null` when the payload has no `seq`. Duplicates do not change it. A gap
   counts as at most 100 lost packets. RAM only, so it also starts over when
   the gateway restarts.
 - The node increments `seq` once per wake, after its radio starts, and its
   retries reuse it. A wake whose radio fails to start is therefore not counted
   as lost; a wake whose sends all time out is.
+
+### Node availability
+
+- A node is `online` from its first fresh packet (approved, not a
+  duplicate) and `offline` once it has been silent longer than
+  `nodeOfflineAfterMs()`: 3 report intervals plus 2 min, or 2 x 60 min
+  (loratemp's critical-battery sleep) plus 5 min while the interval is not
+  known yet or the node's last packet had `lb` set.
+- The interval is learned per `seq` step from two packets of one session, so
+  a lost packet does not stretch it. A packet that arrives after the node was
+  due offline teaches nothing, so an outage never becomes the interval; the
+  last credible one is kept.
+- Only a fresh LoRa packet refreshes a node. MQTT reconnects resend each
+  node's current value, and availability is not put in the offline queue,
+  so neither can make a silent node look alive.
+- After a gateway restart every approved node is `offline` until a fresh
+  packet arrives: the broker may still hold its old retained `online`.
+- On every MQTT connect the nodes' availability goes out first, then the
+  queue, then the gateway's own retained `online` (`sendGatewayOnline()`;
+  `connect()` only sets the last will). Otherwise HA could briefly combine a
+  dead node's stale `online` with the gateway's. Expiry is recomputed before
+  that resend, and the gateway's `online` stays pending until every node's
+  availability write has succeeded; a failed write is retried on the next
+  tick.
+- RAM only. Removing a node clears its retained availability.
 
 ## Rules that exist because something broke
 
@@ -164,7 +193,7 @@ to save one byte.
   discovery topic or unique id, and `htmlEscape()` / `urlEncodeComponent()`
   before any web page.
 - **ArduinoJson drops fields silently when a document is full.** Discovery
-  documents use `kDiscoveryJsonCapacity` (832). When a field is added, the test
+  documents use `kDiscoveryJsonCapacity` (1024). When a field is added, the test
   must deserialize the payload and assert on that field.
 - **Leaving a key out does not clear it in Home Assistant.** Home Assistant
   merges device info across the configs that share a device id. Node discovery
@@ -173,7 +202,9 @@ to save one byte.
   burst, and Home Assistant misses a non-retained reading that arrives before
   it has subscribed. `removeNode()` publishes an empty retained payload to
   clear it.
-- **Deduplication resets on a higher `boot`, or on `boot == 1`.** The
+- **Deduplication resets on a higher `boot` whose `seq` did not go up, or on
+  `boot == 1`.** A higher `boot` with a higher `seq` is the normal next wake
+  of the same session (loratemp counts wakes in `boot`). The
   `(boot, seq)` watermark lives in RAM. A reflashed node restarts at 1, below
   the watermark, and was dropped until the gateway restarted. Do not widen the
   reset to any change in `boot`: that lets two old packets be replayed in

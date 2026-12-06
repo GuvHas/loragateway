@@ -461,8 +461,42 @@ static void test_build_auto_discovery_messages_fit_longest_display_name(void) {
         TEST_ASSERT_EQUAL_STRING(longName.c_str(), doc["dev"]["name"].as<const char*>());
         TEST_ASSERT_EQUAL_STRING("fde884a", doc["dev"]["sw"].as<const char*>());
         TEST_ASSERT_EQUAL_STRING("LoRaGateway", doc["dev"]["via_device"].as<const char*>());
-        TEST_ASSERT_TRUE(doc.containsKey("avty_t"));
+        // Availability fields are added last, so a full document would drop
+        // them first.
+        TEST_ASSERT_EQUAL_STRING("all", doc["avty_mode"].as<const char*>());
+        TEST_ASSERT_EQUAL_UINT32(2, doc["avty"].size());
     }
+}
+
+// Every node entity is available only while both the gateway (its MQTT last
+// will) and the node (reported by the gateway from LoRa receive times) are.
+static void test_node_discovery_uses_gateway_and_node_availability(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("Kitchen", gateway);
+    TEST_ASSERT_EQUAL_STRING("lora/incoming/kitchen/availability",
+                             nodeAvailabilityTopic("lora/incoming", "Kitchen").c_str());
+
+    for (const auto& msg : messages) {
+        StaticJsonDocument<1536> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, msg.payload));
+        TEST_ASSERT_FALSE(doc.containsKey("avty_t"));
+        TEST_ASSERT_EQUAL_STRING("all", doc["avty_mode"].as<const char*>());
+        TEST_ASSERT_EQUAL_UINT32(2, doc["avty"].size());
+        TEST_ASSERT_EQUAL_STRING("lora/incoming/gateway/status", doc["avty"][0]["t"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING("lora/incoming/kitchen/availability", doc["avty"][1]["t"].as<const char*>());
+    }
+}
+
+static void test_node_offline_after_allows_for_missed_reports_and_critical_sleep(void) {
+    const unsigned long min = 60UL * 1000UL;
+    // Unknown interval: 2 x 60 min critical sleep + 5 min.
+    TEST_ASSERT_EQUAL_UINT32(125 * min, nodeOfflineAfterMs(0, false));
+    // Known interval: 3 missed reports + 2 min.
+    TEST_ASSERT_EQUAL_UINT32(17 * min, nodeOfflineAfterMs(5 * min, false));
+    TEST_ASSERT_EQUAL_UINT32(182 * min, nodeOfflineAfterMs(60 * min, false));
+    // Low battery: never less than the critical-sleep allowance.
+    TEST_ASSERT_EQUAL_UINT32(125 * min, nodeOfflineAfterMs(5 * min, true));
+    TEST_ASSERT_EQUAL_UINT32(182 * min, nodeOfflineAfterMs(60 * min, true));
 }
 
 // The gateway and loratemp must use identical radio settings; loratemp pins
@@ -566,7 +600,7 @@ static void test_build_auto_discovery_messages_sanitizes_ha_illegal_characters(v
         TEST_ASSERT_TRUE(isHaDiscoveryTopicSafe(msg.topic));
     }
 
-    StaticJsonDocument<1024> doc;
+    StaticJsonDocument<1536> doc;
     DeserializationError err = deserializeJson(doc, messages[0].payload);
     TEST_ASSERT_FALSE(err);
     std::string uniqId = doc["uniq_id"].as<const char*>();
@@ -896,6 +930,34 @@ static void test_discovery_includes_snr_sensor(void) {
     TEST_ASSERT_EQUAL_STRING("lora_kitchen_snr", doc["uniq_id"].as<const char*>());
 }
 
+// Home Assistant keeps long-term (hourly) statistics only for sensors with a
+// state_class. The unique ids must not change, or HA would create new
+// entities and orphan the existing history.
+static void test_discovery_marks_measurements_for_long_term_statistics(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("kitchen", gateway);
+
+    const char* measured[] = {"t", "h", "v", "r", "snr"};
+    for (const char* suffix : measured) {
+        const MqttMessage* msg = findDiscovery(messages, suffix);
+        TEST_ASSERT_TRUE(msg != nullptr);
+        StaticJsonDocument<1024> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, msg->payload));
+        TEST_ASSERT_EQUAL_STRING("measurement", doc["stat_cla"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING((std::string("lora_kitchen_") + suffix).c_str(),
+                                 doc["uniq_id"].as<const char*>());
+    }
+
+    const char* notMeasured[] = {"boot", "seq", "lb", "err"};
+    for (const char* suffix : notMeasured) {
+        const MqttMessage* msg = findDiscovery(messages, suffix);
+        TEST_ASSERT_TRUE(msg != nullptr);
+        StaticJsonDocument<1024> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, msg->payload));
+        TEST_ASSERT_FALSE(doc.containsKey("stat_cla"));
+    }
+}
+
 static void test_discovery_includes_packet_loss_sensor(void) {
     GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
     std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("kitchen", gateway);
@@ -977,6 +1039,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_unknown_snr_and_loss_are_null);
     RUN_TEST(test_discovery_includes_snr_sensor);
     RUN_TEST(test_discovery_includes_packet_loss_sensor);
+    RUN_TEST(test_discovery_marks_measurements_for_long_term_statistics);
     RUN_TEST(test_loss_window_empty_has_no_value);
     RUN_TEST(test_loss_window_consecutive_seq_is_zero_loss);
     RUN_TEST(test_loss_window_counts_seq_gaps);
@@ -1058,6 +1121,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_build_auto_discovery_messages_uses_display_name);
     RUN_TEST(test_build_auto_discovery_messages_fit_longest_display_name);
     RUN_TEST(test_sanitize_node_name);
+    RUN_TEST(test_node_discovery_uses_gateway_and_node_availability);
+    RUN_TEST(test_node_offline_after_allows_for_missed_reports_and_critical_sleep);
     RUN_TEST(test_radio_profile_matches_nodes);
     RUN_TEST(test_build_gateway_status_message);
 

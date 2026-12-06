@@ -132,9 +132,8 @@ bool Esp32MqttClient::connect() {
     String clientId = String(deviceNamePrefix_.c_str()) + "-" + String(random(0xffff), HEX);
     bool ok = client_.connect(clientId.c_str(), user_.c_str(), pass_.c_str(), lwtTopic_.c_str(), 1,
                                true, "offline");
-    if (ok) {
-        client_.publish(lwtTopic_.c_str(), "online", true);
-    }
+    // The retained "online" is published by GatewayOrchestrator, after the
+    // nodes' availability (see attemptMqttReconnect()).
     return ok;
 }
 

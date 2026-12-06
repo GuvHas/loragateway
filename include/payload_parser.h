@@ -259,6 +259,21 @@ constexpr const char* kRestartCommandPayload = "PRESS";
 
 std::string availabilityTopic(const std::string& baseTopic);
 
+// Per-node availability topic, "<baseTopic>/<lowercased id>/availability":
+// retained "online" or "offline", published by the gateway from when it last
+// received a fresh LoRa packet from the node (see GatewayOrchestrator).
+std::string nodeAvailabilityTopic(const std::string& baseTopic, const std::string& nodeId);
+
+// loratemp's CRITICAL_SLEEP_MINUTES: below its critical battery voltage a
+// node sleeps this long between reports.
+constexpr unsigned long kNodeCriticalSleepMs = 60UL * 60UL * 1000UL;
+
+// How long a node may stay silent before the gateway reports it offline.
+// With a known report interval: 3 missed reports plus 2 min. With none known
+// yet (intervalMs 0), or while the node reports low battery (it may switch
+// to its critical sleep at any wake), at least 2 critical sleeps plus 5 min.
+unsigned long nodeOfflineAfterMs(unsigned long intervalMs, bool lowBattery);
+
 // Command topic for a named gateway command, e.g.
 // gatewayCommandTopic("lora/incoming", "restart") ->
 // "lora/incoming/gateway/command/restart". Mirrors the existing
