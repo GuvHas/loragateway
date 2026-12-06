@@ -122,7 +122,7 @@ Radio settings must match on both sides: 868 MHz, spreading factor 9, CRC on.
 | `<base>/<node id, lowercased>` | yes | Node reading plus `rssi`, `snr` and `loss` (see below) |
 | `<base>` | no | Raw bytes of a JSON packet that failed to parse, or lowercase hex of a bad binary frame |
 | `<base>/<node id, lowercased>/availability` | yes | `online` or `offline` for that node, from LoRa receive times (see below) |
-| `<base>/gateway/status` | yes | `online` or `offline` (last will). Availability topic for every entity; node entities also need their node's topic (`avty_mode: all`). |
+| `<base>/gateway/status` | yes | `online` (published after node availability on each connect) or `offline` (last will). Availability topic for every entity; node entities also need their node's topic (`avty_mode: all`). |
 | `<base>/gateway/state` | yes | Gateway diagnostics JSON |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
@@ -164,13 +164,19 @@ to save one byte.
   (loratemp's critical-battery sleep) plus 5 min while the interval is not
   known yet or the node's last packet had `lb` set.
 - The interval is learned per `seq` step from two packets of one session, so
-  a lost packet does not stretch it.
+  a lost packet does not stretch it. A packet that arrives after the node was
+  due offline teaches nothing, so an outage never becomes the interval; the
+  last credible one is kept.
 - Only a fresh LoRa packet refreshes a node. MQTT reconnects resend each
   node's current value, and availability is not put in the offline queue,
   so neither can make a silent node look alive.
-- Approved nodes start with the gateway's boot time as their last packet,
-  so a node that never reports after a gateway restart still goes offline.
-  RAM only. Removing a node clears its retained availability.
+- After a gateway restart every approved node is `offline` until a fresh
+  packet arrives: the broker may still hold its old retained `online`.
+- On every MQTT connect the nodes' availability goes out first, then the
+  queue, then the gateway's own retained `online` (`sendGatewayOnline()`;
+  `connect()` only sets the last will). Otherwise HA could briefly combine a
+  dead node's stale `online` with the gateway's.
+- RAM only. Removing a node clears its retained availability.
 
 ## Rules that exist because something broke
 

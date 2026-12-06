@@ -73,13 +73,15 @@ public:
 
     bool publish(const std::string& topic, const std::string& payload, bool retain) override {
         if (!connected_ || !publishShouldSucceed) return false;
-        // Per-node availability ("<base>/<id>/availability") is recorded on
-        // its own, so the many tests that count readings and discovery
+        // Availability ("<base>/<id>/availability") is recorded on its own, so the many tests that count readings and discovery
         // messages in `published` don't depend on it.
-        const std::string kAvailSuffix = "/availability";
-        bool isAvailability = topic.size() > kAvailSuffix.size() &&
-                              topic.compare(topic.size() - kAvailSuffix.size(), kAvailSuffix.size(),
-                                            kAvailSuffix) == 0;
+        // The gateway's own "<base>/gateway/status" goes there too, so tests
+        // can check the order in which availability is announced.
+        auto endsWith = [&](const std::string& suffix) {
+            return topic.size() > suffix.size() &&
+                   topic.compare(topic.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        bool isAvailability = endsWith("/availability") || endsWith("/gateway/status");
         (isAvailability ? availability : published).push_back(PublishedMessage{topic, payload, retain});
         return true;
     }

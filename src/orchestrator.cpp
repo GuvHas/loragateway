@@ -141,7 +141,13 @@ void GatewayOrchestrator::begin() {
     nameByNode_ = parseNodeNames(store_.loadNodeNamesCsv());
     unsigned long now = clock_.millis();
     for (const auto& id : allowList_.entries()) {
-        presenceByNode_[toLowerAscii(id)].lastRxMs = now;
+        // The broker may still hold this node's retained "online" from before
+        // the restart. Report it offline until a fresh packet arrives; that
+        // goes out before the gateway's own "online" (attemptMqttReconnect()).
+        NodePresence& p = presenceByNode_[toLowerAscii(id)];
+        p.lastRxMs = now;
+        p.state = Availability::Offline;
+        p.needsSend = true;
     }
 }
 
@@ -347,13 +353,18 @@ void GatewayOrchestrator::attemptMqttReconnect() {
         // Also retried every tick while connected (see tick()) in case this
         // particular attempt fails without the connection itself dropping.
         subscribeToCommands();
-        flushQueue();
-        // Resend every node's current availability (sent at the end of this
-        // tick, after the queue). It is computed from receive times, so a
-        // reconnect never makes a silent node look fresh.
+        // Every node's current availability goes out first, then the queue,
+        // and only then the gateway's own "online": with avty_mode all, Home
+        // Assistant would otherwise briefly combine a node's stale retained
+        // "online" with the gateway's. Availability is computed from receive
+        // times, so a reconnect never makes a silent node look fresh.
         for (auto& entry : presenceByNode_) {
             if (entry.second.state != Availability::Unknown) entry.second.needsSend = true;
         }
+        sendNodeAvailability();
+        flushQueue();
+        gatewayOnlinePending_ = true;
+        sendGatewayOnline();
     }
 }
 
@@ -650,7 +661,13 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
 void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSession) {
     unsigned long now = clock_.millis();
     NodePresence& p = presenceByNode_[toLowerAscii(reading.id)];
-    if (sameSession && p.hasSeq && reading.seq > p.lastSeq) {
+    // Learn only from a packet that arrived while the node was still
+    // considered online: the first packet back after an outage would
+    // otherwise teach the outage as the interval (6 h silence -> 18 h
+    // timeout). The last credible interval is kept instead.
+    bool onTime = p.state == Availability::Online &&
+                  now - p.lastRxMs <= nodeOfflineAfterMs(p.intervalMs, p.lowBattery);
+    if (onTime && sameSession && p.hasSeq && reading.seq > p.lastSeq) {
         // Per seq step, so a lost packet in between does not stretch it.
         unsigned long interval = (now - p.lastRxMs) / (reading.seq - p.lastSeq);
         if (interval > 0) p.intervalMs = interval;
@@ -670,14 +687,26 @@ void GatewayOrchestrator::checkNodeAvailability() {
             now - p.lastRxMs > nodeOfflineAfterMs(p.intervalMs, p.lowBattery)) {
             setNodeAvailability(entry.first, false);
         }
-        if (p.needsSend && online()) {
-            bool isOnline = p.state == Availability::Online;
-            if (mqtt_.publish(nodeAvailabilityTopic(baseTopic_, entry.first), isOnline ? "online" : "offline",
-                              true)) {
-                p.needsSend = false;
-            }
+    }
+    sendNodeAvailability();
+    sendGatewayOnline();
+}
+
+void GatewayOrchestrator::sendNodeAvailability() {
+    for (auto& entry : presenceByNode_) {
+        NodePresence& p = entry.second;
+        if (!p.needsSend || !online()) continue;
+        bool isOnline = p.state == Availability::Online;
+        if (mqtt_.publish(nodeAvailabilityTopic(baseTopic_, entry.first), isOnline ? "online" : "offline",
+                          true)) {
+            p.needsSend = false;
         }
     }
+}
+
+void GatewayOrchestrator::sendGatewayOnline() {
+    if (!gatewayOnlinePending_ || !online()) return;
+    if (mqtt_.publish(availabilityTopic(baseTopic_), "online", true)) gatewayOnlinePending_ = false;
 }
 
 void GatewayOrchestrator::setNodeAvailability(const std::string& nodeId, bool online) {

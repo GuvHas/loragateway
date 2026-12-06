@@ -168,6 +168,11 @@ private:
     void notePresence(const SensorReading& reading, bool sameSession);
     void checkNodeAvailability();
     void setNodeAvailability(const std::string& nodeId, bool online);
+    void sendNodeAvailability();
+    // Publishes the gateway's retained "online" (its last will is "offline")
+    // once per MQTT connection, after the nodes' availability.
+    void sendGatewayOnline();
+    bool gatewayOnlinePending_ = false;
     // Republishes discovery for an already-discovered node now, or after
     // its in-flight batch completes (see pendingRediscovery_). A node not
     // yet discovered picks up the change on its first discovery anyway.
