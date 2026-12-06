@@ -171,7 +171,9 @@ to save one byte.
   burst, and Home Assistant misses a non-retained reading that arrives before
   it has subscribed. `removeNode()` publishes an empty retained payload to
   clear it.
-- **Deduplication resets on a higher `boot`, or on `boot == 1`.** The
+- **Deduplication resets on a higher `boot` whose `seq` did not go up, or on
+  `boot == 1`.** A higher `boot` with a higher `seq` is the normal next wake
+  of the same session (loratemp counts wakes in `boot`). The
   `(boot, seq)` watermark lives in RAM. A reflashed node restarts at 1, below
   the watermark, and was dropped until the gateway restarted. Do not widen the
   reset to any change in `boot`: that lets two old packets be replayed in
