@@ -256,6 +256,7 @@ void GatewayOrchestrator::requestRestart(const std::string& reason) {
 }
 
 void GatewayOrchestrator::tick() {
+    bool reconnected = false;
     if (wifi_.connected()) {
         wifiOutageActive_ = false;
         if (mqtt_.connected()) {
@@ -273,13 +274,16 @@ void GatewayOrchestrator::tick() {
         } else {
             commandsSubscribed_ = false;
             haStatusSubscribed_ = false;
-            attemptMqttReconnect();
+            reconnected = attemptMqttReconnect();
         }
     } else {
         handleWifiDown();
     }
     ingestLoRaPacket();
-    checkNodeAvailability();
+    // A reconnect has just sent every node's availability. One attempt per
+    // tick: a write that failed is retried on the next tick, not straight
+    // into the same struggling socket, and the gateway's "online" waits.
+    if (!reconnected) checkNodeAvailability();
 }
 
 void GatewayOrchestrator::handleWifiDown() {
@@ -339,10 +343,10 @@ void GatewayOrchestrator::attemptWifiReconnect() {
     }
 }
 
-void GatewayOrchestrator::attemptMqttReconnect() {
+bool GatewayOrchestrator::attemptMqttReconnect() {
     unsigned long now = clock_.millis();
     if (hasAttemptedMqttReconnect_ && (now - lastMqttReconnectAttemptMs_) < mqttReconnectBackoffMs_) {
-        return;
+        return false;
     }
     hasAttemptedMqttReconnect_ = true;
     lastMqttReconnectAttemptMs_ = now;
@@ -368,7 +372,9 @@ void GatewayOrchestrator::attemptMqttReconnect() {
         flushQueue();
         gatewayOnlinePending_ = true;
         sendGatewayOnline();
+        return true;
     }
+    return false;
 }
 
 bool GatewayOrchestrator::subscribeToCommands() {
