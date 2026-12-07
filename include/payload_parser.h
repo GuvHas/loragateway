@@ -240,6 +240,19 @@ struct GatewayStats {
     int wifiDisconnectReason = 0;
 };
 
+// OTA password, provisioned over USB serial with "ota_pass <password>" and
+// stored under the "ota_pass" Preferences key. ArduinoOTA stays off until one
+// is set. A password compiled into the public firmware image would be the
+// same for every installation, so there is no default.
+constexpr size_t kMinOtaPasswordLength = 8;
+constexpr size_t kMaxOtaPasswordLength = 64;
+
+// Parses one serial line. True, with `password` set, for "ota_pass <pw>"
+// where <pw> is kMinOtaPasswordLength..kMaxOtaPasswordLength printable ASCII
+// characters without spaces. Surrounding whitespace and CR/LF are ignored.
+// `password` is left untouched otherwise.
+bool parseOtaPasswordCommand(const std::string& line, std::string& password);
+
 // The gateway's own firmware version, embedded as "sw" in its HA discovery
 // device block (see buildGatewayDiscoveryMessages() and
 // buildGatewayCommandDiscoveryMessages() in payload_parser.cpp), is the

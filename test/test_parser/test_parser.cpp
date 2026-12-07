@@ -624,6 +624,26 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
     }
 }
 
+// OTA password provisioning over USB serial: "ota_pass <password>".
+static void test_parse_ota_password_command(void) {
+    std::string pw;
+    TEST_ASSERT_TRUE(parseOtaPasswordCommand("ota_pass s3cret-pw\r\n", pw));
+    TEST_ASSERT_EQUAL_STRING("s3cret-pw", pw.c_str());
+    TEST_ASSERT_TRUE(parseOtaPasswordCommand("  ota_pass   another1  ", pw));
+    TEST_ASSERT_EQUAL_STRING("another1", pw.c_str());
+
+    pw = "unchanged";
+    TEST_ASSERT_FALSE(parseOtaPasswordCommand("ota_pass short", pw));        // < 8
+    TEST_ASSERT_FALSE(parseOtaPasswordCommand("ota_pass", pw));
+    TEST_ASSERT_FALSE(parseOtaPasswordCommand("ota_pass two words", pw));    // no spaces
+    TEST_ASSERT_FALSE(parseOtaPasswordCommand("ota_passwordxx", pw));
+    TEST_ASSERT_FALSE(parseOtaPasswordCommand("status", pw));
+    TEST_ASSERT_FALSE(parseOtaPasswordCommand("ota_pass " + std::string(kMaxOtaPasswordLength + 1, 'a'), pw));
+    TEST_ASSERT_FALSE(parseOtaPasswordCommand("ota_pass bad\x01pass", pw));  // control char
+    TEST_ASSERT_EQUAL_STRING("unchanged", pw.c_str());
+    TEST_ASSERT_TRUE(parseOtaPasswordCommand("ota_pass " + std::string(kMaxOtaPasswordLength, 'a'), pw));
+}
+
 static void test_build_gateway_status_message(void) {
     GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
     GatewayStats stats;
@@ -1125,6 +1145,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_node_offline_after_allows_for_missed_reports_and_critical_sleep);
     RUN_TEST(test_radio_profile_matches_nodes);
     RUN_TEST(test_build_gateway_status_message);
+    RUN_TEST(test_parse_ota_password_command);
 
     return UNITY_END();
 }

@@ -43,6 +43,29 @@ Artifacts need a GitHub sign-in to download; the release does not.
 > (or run `pio run -e ttgo-lora32-v21 -t upload`). Later updates can use
 > `firmware.bin` or OTA again.
 
+## OTA updates need a password
+
+Network updates (ArduinoOTA) stay off until the gateway has its own OTA
+password. Set it once over USB: open a serial monitor at 115200 baud
+(`pio device monitor`, or the Arduino IDE) and send
+
+```
+ota_pass <password>
+```
+
+8 to 64 characters, no spaces. The gateway answers `OTA password saved; OTA
+is enabled.` and keeps it across reboots and updates. Send the command again
+to change it. Then update over the network with the same password, for
+example `pio run -e ttgo-lora32-v21 -t upload --upload-port <gateway-ip>
+--upload-flags="--auth=<password>"` with `upload_protocol = espota`, or
+`espota.py -i <gateway-ip> -a <password> -f firmware.bin`.
+
+The web portal's own firmware upload page (`/update`) is disabled: it had no
+password, so anyone on the network could replace the firmware.
+
+There is no built-in default password on purpose: the release image is
+public, so a default would be the same for everyone.
+
 ## First setup
 
 1. Flash `firmware-full.bin` over USB (see above).
@@ -57,6 +80,8 @@ Artifacts need a GitHub sign-in to download; the release does not.
    then appear in Home Assistant through MQTT discovery.
 5. Optionally give each approved node a name on the same page (see
    "Naming nodes" below).
+6. To update over the network later, set an OTA password over USB (see
+   "OTA updates need a password" above).
 
 ## Naming nodes
 

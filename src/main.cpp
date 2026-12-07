@@ -151,6 +151,9 @@ volatile int lastWifiDisconnectReason = 0;
 // ArduinoOTA (and its mDNS) is started on the first WiFi connection rather
 // than in setup(), so OTA by hostname also works after a boot without WiFi.
 bool otaStarted = false;
+// Per-device OTA password from the "ota_pass" Preferences key, set over USB
+// serial (handleSerialCommands()). ArduinoOTA is not started without one.
+std::string otaPassword;
 
 // Forward declaration: Esp32Display (below) invokes this on every display
 // update so the existing screen-timeout bookkeeping keeps working without
@@ -372,9 +375,36 @@ void ensureNetworkServices() {
     wm.startWebPortal();
     registerWebRoutes();
   }
-  if (!otaStarted) {
+  if (!otaStarted && !otaPassword.empty()) {
+    ArduinoOTA.setPassword(otaPassword.c_str());
     ArduinoOTA.begin();
     otaStarted = true;
+  }
+}
+
+// Reads USB serial lines without blocking. "ota_pass <password>" stores the
+// OTA password (see parseOtaPasswordCommand()); USB is the trusted path,
+// since anyone on the LAN can reach the web portal.
+void handleSerialCommands() {
+  static std::string line;
+  while (Serial.available() > 0) {
+    char c = static_cast<char>(Serial.read());
+    if (c != '\n') {
+      if (line.size() < 2 * gateway::kMaxOtaPasswordLength) line += c;
+      continue;
+    }
+    std::string password;
+    if (gateway::parseOtaPasswordCommand(line, password)) {
+      preferences.putString("ota_pass", password.c_str());
+      otaPassword = password;
+      if (otaStarted) ArduinoOTA.setPassword(otaPassword.c_str());
+      Serial.println("OTA password saved; OTA is enabled.");
+    } else if (line.rfind("ota_pass", 0) == 0) {
+      Serial.printf("Usage: ota_pass <password> (%u-%u characters, no spaces)\n",
+                    static_cast<unsigned>(gateway::kMinOtaPasswordLength),
+                    static_cast<unsigned>(gateway::kMaxOtaPasswordLength));
+    }
+    line.clear();
   }
 }
 
@@ -491,6 +521,10 @@ void setup() {
   wakeDisplay(SCREEN_TIMEOUT_MS);
 
   preferences.begin("loraconf", false);
+  otaPassword = preferences.getString("ota_pass", "").c_str();
+  if (otaPassword.empty()) {
+    Serial.println("OTA disabled: no password. Send \"ota_pass <password>\" over USB serial.");
+  }
   if(preferences.getString("server", "").length() > 0){
      preferences.getString("server").toCharArray(mqtt_server, FIELD_LEN);
      preferences.getString("port").toCharArray(mqtt_port, PORT_LEN);
@@ -556,6 +590,16 @@ void setup() {
   wm.setConfigPortalTimeout(CONFIG_PORTAL_TIMEOUT_S);
   wm.setAPClientCheck(true);
   wm.setSaveConfigCallback(saveConfigCallback);
+  // WiFiManager registers /update and /u (an unauthenticated firmware upload)
+  // on every portal, including the LAN web portal. This callback runs before
+  // its routes are added, and the first matching handler wins, so these
+  // refuse the upload; firmware goes through password-protected ArduinoOTA
+  // or USB instead.
+  wm.setWebServerCallback([]() {
+    auto refuse = []() { wm.server->send(403, "text/plain", "Firmware upload disabled; use OTA with password or USB"); };
+    wm.server->on("/update", refuse);
+    wm.server->on("/u", refuse);
+  });
 
   // Add "Manage Devices" link to the main portal menu
   const char* menu[] = {"wifi", "param", "info", "custom", "exit"};
@@ -642,6 +686,7 @@ void loop() {
 
   wm.process();
   ensureNetworkServices();
+  handleSerialCommands();
   if (otaStarted) ArduinoOTA.handle();
 
   if (isScreenOn && (millis() - lastScreenUpdate > screenTimeout)) {

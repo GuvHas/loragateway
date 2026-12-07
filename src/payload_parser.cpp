@@ -826,6 +826,25 @@ std::vector<MqttMessage> buildGatewayCommandDiscoveryMessages(const GatewayIdent
     return messages;
 }
 
+bool parseOtaPasswordCommand(const std::string& line, std::string& password) {
+    auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t b = 0, e = line.size();
+    while (b < e && isSpace(line[b])) ++b;
+    while (e > b && isSpace(line[e - 1])) --e;
+    static const std::string kCommand = "ota_pass";
+    if (e - b <= kCommand.size() || line.compare(b, kCommand.size(), kCommand) != 0) return false;
+    size_t p = b + kCommand.size();
+    if (!isSpace(line[p])) return false;
+    while (p < e && isSpace(line[p])) ++p;
+    std::string candidate = line.substr(p, e - p);
+    if (candidate.size() < kMinOtaPasswordLength || candidate.size() > kMaxOtaPasswordLength) return false;
+    for (char c : candidate) {
+        if (c <= ' ' || c > '~') return false;
+    }
+    password = candidate;
+    return true;
+}
+
 MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const GatewayStats& stats) {
     StaticJsonDocument<kStatusJsonCapacity> doc;
     doc["uptime_s"] = stats.uptimeSeconds;

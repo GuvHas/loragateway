@@ -229,7 +229,7 @@ to save one byte.
 - **Preferences key names are limited to 15 characters.** Keys in use:
   `allow` (allowlist), `swver` (node versions), `names` (node names), plus
   the settings `main.cpp` saves in the same `loraconf` namespace
-  (`server`, `port`, `user`, `pass`, `topic`, `devname`). Pick a new key that
+  (`server`, `port`, `user`, `pass`, `topic`, `devname`, `ota_pass`). Pick a new key that
   does not collide.
 - **A friendly name never replaces the node id as a key.** `setNodeName()`
   changes only the discovery `name` and `dev.name`; topics, `uniq_id` and
@@ -249,6 +249,13 @@ to save one byte.
   WiFi recovery is paused; after it closes, recovery backs off from 10 s to
   60 s, makes every third attempt `IWifiRadio::hardReset()`, and requests a
   restart after 10 minutes offline.
+- **OTA needs a per-device password.** ArduinoOTA starts only once
+  `ota_pass` is set, over USB serial (`ota_pass <password>`,
+  `parseOtaPasswordCommand()`). The release image is public, so there is no
+  compiled-in default. WiFiManager registers an unauthenticated firmware
+  upload (`/update`, `/u`) on the LAN web portal; `setWebServerCallback()`
+  registers 403 handlers for both first, and the first matching handler
+  wins. Do not remove them.
 - **Boot-time WiFi connect must finish inside the watchdog.** WiFiManager's
   default connect timeout falls back to 60 s; it is set to 15 s.
 
