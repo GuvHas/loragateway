@@ -377,6 +377,13 @@ bool GatewayOrchestrator::attemptMqttReconnect() {
     return false;
 }
 
+bool publishAllRetained(IMqttClient& mqtt, const std::vector<MqttMessage>& messages) {
+    for (const auto& msg : messages) {
+        if (!mqtt.publish(msg.topic, msg.payload, true)) return false;
+    }
+    return true;
+}
+
 bool GatewayOrchestrator::subscribeToCommands() {
     if (!commandsSubscribed_) {
         commandsSubscribed_ = mqtt_.subscribe(
@@ -389,9 +396,14 @@ bool GatewayOrchestrator::subscribeToCommands() {
                 // redelivered by the broker on every future subscribe (i.e.
                 // every MQTT reconnect), causing an infinite reboot loop that
                 // only clearing the broker's retained message by hand could
-                // break.
-                mqtt_.publish(topic, "", true);
-                requestRestart("MQTT command");
+                // break. A failed clear therefore skips the restart: the
+                // gateway stays up and the operator can press again, rather
+                // than risk a retained PRESS rebooting it on every
+                // reconnect. A successful publish is only a local write, not
+                // a broker acknowledgement.
+                if (mqtt_.publish(topic, "", true)) {
+                    requestRestart("MQTT command");
+                }
             });
     }
     if (!haStatusSubscribed_) {

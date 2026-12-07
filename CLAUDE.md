@@ -128,7 +128,7 @@ gateway and every node in one session.
 | `<base>` | no | Raw bytes of a JSON packet that failed to parse, or lowercase hex of a bad binary frame |
 | `<base>/<node id, lowercased>/availability` | yes | `online` or `offline` for that node, from LoRa receive times (see below) |
 | `<base>/gateway/status` | yes | `online` (published after node availability on each connect) or `offline` (last will). Availability topic for every entity; node entities also need their node's topic (`avty_mode: all`). |
-| `<base>/gateway/state` | yes | Gateway diagnostics JSON |
+| `<base>/gateway/state` | yes | Gateway diagnostics JSON, including `rx_ring_drops` (packets lost because the receive ring was full, separate from `packets_dropped`, the MQTT queue evictions), `reset_reason` (`esp_reset_reason()`) and `uptime_s` (64-bit timer, no 49.7-day wrap) |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
 | `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (10) entities per node |
@@ -224,8 +224,12 @@ to save one byte.
   must not allocate and must not log. `LoRa.onReceive()` takes a plain function
   pointer, hence the static trampoline. PubSubClient's callback is a
   `std::function` on ESP32 and needs none.
-- **The restart handler clears the retained command first.** A retained
-  `PRESS` would otherwise restart the gateway on every reconnect.
+- **The restart handler clears the retained command first,** and restarts
+  only if that write succeeded. A retained `PRESS` would otherwise restart
+  the gateway on every reconnect.
+- **Gateway discovery counts as sent only when every config was written**
+  (`publishAllRetained()`); otherwise `loop()` retries it on the next status
+  interval.
 - **Preferences key names are limited to 15 characters.** Keys in use:
   `allow` (allowlist), `swver` (node versions), `names` (node names), plus
   the settings `main.cpp` saves in the same `loraconf` namespace

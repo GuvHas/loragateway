@@ -785,6 +785,8 @@ std::vector<MqttMessage> buildGatewayDiscoveryMessages(const GatewayIdentity& ga
     // buildGatewayStatusMessage() below) but had no discovery entity, so it
     // was never visible in Home Assistant despite being on the wire.
     messages.push_back(buildGwSensor("uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration"));
+    messages.push_back(buildGwSensor("rx_ring_drops", "Radio RX Buffer Drops",
+                                     "{{ value_json.rx_ring_drops }}", "pkts", ""));
     return messages;
 }
 
@@ -840,6 +842,8 @@ MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const Gate
     doc["packets_dropped"] = stats.packetsDropped;
     doc["wifi_reconnects"] = stats.wifiReconnects;
     doc["wifi_disc_reason"] = stats.wifiDisconnectReason;
+    doc["rx_ring_drops"] = stats.rxRingDrops;
+    doc["reset_reason"] = stats.resetReason;
 
     MqttMessage msg;
     msg.topic = gateway.baseTopic + "/gateway/state";

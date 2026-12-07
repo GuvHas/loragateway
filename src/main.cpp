@@ -10,6 +10,9 @@
 #include <ArduinoOTA.h>
 #include <esp_arduino_version.h>
 #include <esp_task_wdt.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <atomic>
 
 #include "hal_esp32.h"
 #include "orchestrator.h"
@@ -147,7 +150,9 @@ bool gatewayDiscoverySent = false;
 
 // ESP-IDF reason code of the last station disconnect, written from the WiFi
 // event task and published in <base>/gateway/state as wifi_disc_reason.
-volatile int lastWifiDisconnectReason = 0;
+// An independent diagnostic value, so relaxed atomic access is enough;
+// volatile alone gives no C++ synchronization across tasks.
+std::atomic<int> lastWifiDisconnectReason{0};
 // ArduinoOTA (and its mDNS) is started on the first WiFi connection rather
 // than in setup(), so OTA by hostname also works after a boot without WiFi.
 bool otaStarted = false;
@@ -426,7 +431,9 @@ void publishGatewayStatus() {
   if (!orchestrator.online()) return;
 
   gateway::GatewayStats stats;
-  stats.uptimeSeconds = millis() / 1000;
+  // esp_timer is 64-bit; millis() wraps after 49.7 days, which would look
+  // like a reboot in Home Assistant.
+  stats.uptimeSeconds = static_cast<unsigned long>(esp_timer_get_time() / 1000000LL);
   stats.freeHeapBytes = ESP.getFreeHeap();
   stats.wifiRssi = WiFi.RSSI();
   stats.packetsReceived = orchestrator.packetsReceived();
@@ -435,19 +442,20 @@ void publishGatewayStatus() {
   stats.queueDepth = orchestrator.queuedMessageCount();
   stats.packetsDropped = orchestrator.droppedMessageCount();
   stats.wifiReconnects = orchestrator.wifiReconnectAttempts();
-  stats.wifiDisconnectReason = lastWifiDisconnectReason;
+  stats.wifiDisconnectReason = lastWifiDisconnectReason.load(std::memory_order_relaxed);
+  stats.rxRingDrops = loRaReceiver.droppedByIsr();
+  stats.resetReason = static_cast<int>(esp_reset_reason());
 
   gateway::MqttMessage msg = gateway::buildGatewayStatusMessage(currentGatewayIdentity(), stats);
   mqttAdapter.publish(msg.topic, msg.payload, true);
 }
 
-void sendGatewayDiscovery() {
-  for (const auto& msg : gateway::buildGatewayDiscoveryMessages(currentGatewayIdentity())) {
-    mqttAdapter.publish(msg.topic, msg.payload, true);
-  }
-  for (const auto& msg : gateway::buildGatewayCommandDiscoveryMessages(currentGatewayIdentity())) {
-    mqttAdapter.publish(msg.topic, msg.payload, true);
-  }
+// True only if every discovery config was written; the caller retries on
+// the next status interval otherwise.
+bool sendGatewayDiscovery() {
+  const auto identity = currentGatewayIdentity();
+  return gateway::publishAllRetained(mqttAdapter, gateway::buildGatewayDiscoveryMessages(identity)) &&
+         gateway::publishAllRetained(mqttAdapter, gateway::buildGatewayCommandDiscoveryMessages(identity));
 }
 
 // Task watchdog: panic (and so reboot) if loop() stops calling
@@ -513,7 +521,7 @@ void setup() {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
-    lastWifiDisconnectReason = info.wifi_sta_disconnected.reason;
+    lastWifiDisconnectReason.store(info.wifi_sta_disconnected.reason, std::memory_order_relaxed);
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
   custom_mqtt_server.setValue(mqtt_server, FIELD_LEN);
@@ -715,8 +723,7 @@ void loop() {
   if (orchestrator.online() && (millis() - lastStatusPublish > STATUS_PUBLISH_MS)) {
     lastStatusPublish = millis();
     if (!gatewayDiscoverySent) {
-      sendGatewayDiscovery();
-      gatewayDiscoverySent = true;
+      gatewayDiscoverySent = sendGatewayDiscovery();
     }
     publishGatewayStatus();
   }
