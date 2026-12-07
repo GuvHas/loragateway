@@ -352,6 +352,8 @@ namespace {
 constexpr uint8_t kFlagLowBattery = 0x01;
 constexpr uint8_t kFlagSensorError = 0x02;
 constexpr uint8_t kFlagSwPresent = 0x04;
+constexpr uint8_t kFlagSessionPresent = 0x08;  // v2: 4-byte session id at the end
+constexpr size_t kSessionBytes = 4;
 constexpr int16_t kNullTemperature = INT16_MIN;   // 0x8000
 constexpr uint16_t kNullHumidity = 0xFFFF;
 // Bytes after the id: boot (3), seq (3), t (2), h (2), v (1).
@@ -378,22 +380,37 @@ ParseResult parseBinarySensorFrame(const uint8_t* data, size_t length) {
     const size_t idLen = data[2];
     const size_t fixedEnd = 3 + idLen + kFixedFieldBytes;
     const bool hasSw = (flags & kFlagSwPresent) != 0;
+    const bool hasSession = (flags & kFlagSessionPresent) != 0;
+    const size_t sessionBytes = hasSession ? kSessionBytes : 0;
 
     // Exact length check before reading anything past the header.
     size_t swLen = 0;
+    size_t swEnd = fixedEnd;
     if (hasSw) {
         if (length < fixedEnd + 1) {
             result.error = ParseError::BadFrame;
             return result;
         }
         swLen = data[fixedEnd];
-        if (swLen == 0 || length != fixedEnd + 1 + swLen) {
+        swEnd = fixedEnd + 1 + swLen;
+        if (swLen == 0) {
             result.error = ParseError::BadFrame;
             return result;
         }
-    } else if (length != fixedEnd) {
+    }
+    if (length != swEnd + sessionBytes) {
         result.error = ParseError::BadFrame;
         return result;
+    }
+    uint32_t sessionId = 0;
+    if (hasSession) {
+        const uint8_t* s = data + swEnd;
+        sessionId = static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 8) |
+                    (static_cast<uint32_t>(s[2]) << 16) | (static_cast<uint32_t>(s[3]) << 24);
+        if (sessionId == 0) {
+            result.error = ParseError::BadFrame;
+            return result;
+        }
     }
 
     std::string sanitizedId = sanitizeMqttTopicSegment(
@@ -426,6 +443,7 @@ ParseResult parseBinarySensorFrame(const uint8_t* data, size_t length) {
     if (hasSw) {
         reading.swVersion = std::string(reinterpret_cast<const char*>(data + fixedEnd + 1), swLen);
     }
+    if (hasSession) reading.sessionId = sessionId;
 
     result.reading = reading;
     return result;
@@ -601,6 +619,7 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading, const LinkQual
     doc["rssi"] = link.rssi;
     if (link.snr.has_value()) doc["snr"] = *link.snr; else doc["snr"] = nullptr;
     if (link.lossPct.has_value()) doc["loss"] = *link.lossPct; else doc["loss"] = nullptr;
+    if (link.sessionChanges.has_value()) doc["sess_chg"] = *link.sessionChanges; else doc["sess_chg"] = nullptr;
 
     MqttMessage msg;
     msg.topic = topic;
@@ -736,6 +755,12 @@ std::vector<MqttMessage> buildAutoDiscoveryMessages(const std::string& nodeId,
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "loss", "Packet Loss",
                                              "{{ value_json.loss }}", "%", "", gateway, "diagnostic", 1,
                                              swVersion, displayName));
+    // v2 nodes only (null for v1): power cycles seen since this gateway
+    // started. A gateway restart or a long silence hides some, so it is not
+    // a lifetime reset count.
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "sess_chg", "Observed Session Changes",
+                                             "{{ value_json.sess_chg }}", "", "", gateway, "diagnostic",
+                                             -1, swVersion, displayName, "total_increasing"));
     return messages;
 }
 

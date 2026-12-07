@@ -1,5 +1,6 @@
 #include "orchestrator.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -188,6 +189,17 @@ bool GatewayOrchestrator::removeNode(const std::string& id) {
     swVersionByNode_.erase(id);
     lossByNode_.erase(id);
     presenceByNode_.erase(toLowerAscii(id));
+    // Forget the node's v2 sessions, so a node reflashed back to v1 is
+    // heard again (its v1 packets are dropped while a session is known).
+    // Case-insensitive, like the allowlist; the map uses the packet's
+    // spelling of the id.
+    for (auto it = sessionByNode_.begin(); it != sessionByNode_.end();) {
+        if (toLowerAscii(it->first) == toLowerAscii(id)) {
+            it = sessionByNode_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
     if (nameByNode_.erase(id) > 0) store_.saveNodeNamesCsv(serializeNodeVersions(nameByNode_));
 
@@ -603,7 +615,52 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     // after this node's first look like a duplicate of (0, 0) forever.
     bool isDuplicate = false;
     bool sameSession = false;
-    if (reading.hasSeq) {
+    uint32_t orderSeq = reading.seq;
+    if (reading.sessionId.has_value()) {
+        const uint32_t session = *reading.sessionId;
+        auto restartLoss = [&](uint32_t seq) {
+            PacketLossWindow& window = lossByNode_[reading.id];
+            window.reset();
+            window.received(seq);
+        };
+        auto it = sessionByNode_.find(reading.id);
+        if (it == sessionByNode_.end()) {
+            // First session seen since this gateway started: a baseline.
+            SessionState& st = sessionByNode_[reading.id];
+            st.current = session;
+            st.lastSeq = reading.seq;
+            st.orderSeq = reading.seq;
+            restartLoss(reading.seq);
+        } else if (it->second.current == session) {
+            SessionState& st = it->second;
+            const uint32_t delta = (reading.seq - st.lastSeq) & 0xFFFFFFu;
+            if (delta == 0 || delta >= 0x800000u) {
+                isDuplicate = true;  // retransmission or an older seq
+            } else {
+                sameSession = true;
+                st.lastSeq = reading.seq;
+                st.orderSeq += delta;
+                orderSeq = st.orderSeq;
+                lossByNode_[reading.id].received(st.orderSeq);
+            }
+        } else if (std::find(it->second.retired.begin(), it->second.retired.end(), session) !=
+                   it->second.retired.end()) {
+            isDuplicate = true;  // late packet from an earlier power cycle
+        } else {
+            SessionState& st = it->second;
+            st.retired.push_front(st.current);
+            while (st.retired.size() > kRetiredSessions) st.retired.pop_back();
+            st.current = session;
+            st.lastSeq = reading.seq;
+            st.orderSeq = reading.seq;
+            st.changes++;
+            restartLoss(reading.seq);
+        }
+    } else if (sessionByNode_.count(reading.id) != 0) {
+        // A v1 packet from a node that already speaks v2 was sent before its
+        // reflash: it must not reset tracking or revive an old reading.
+        isDuplicate = true;
+    } else if (reading.hasSeq) {
         auto seenIt = lastSeenByNode_.find(reading.id);
         if (seenIt == lastSeenByNode_.end()) {
             lastSeenByNode_[reading.id] = LastSeen{reading.bootCount, reading.seq};
@@ -638,7 +695,7 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
         }
     }
     if (isDuplicate) return;
-    notePresence(reading, sameSession);
+    notePresence(reading, sameSession, orderSeq);
 
     LinkQuality link;
     link.rssi = packet.rssi;
@@ -647,12 +704,14 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
         auto lossIt = lossByNode_.find(reading.id);
         if (lossIt != lossByNode_.end()) link.lossPct = lossIt->second.lossPercent();
     }
+    auto sessionIt = sessionByNode_.find(reading.id);
+    if (sessionIt != sessionByNode_.end()) link.sessionChanges = sessionIt->second.changes;
     MqttMessage stateMsg = buildSensorStateMessage(reading, link, route.topic);
     if (onPacketForwarded_) onPacketForwarded_(stateMsg.topic, stateMsg.payload);
     // Retained, same convention as the gateway's own status message (see
     // main.cpp's publishGatewayStatus()): on a node's first sighting (or any
     // re-discovery after a gateway restart/reflash), this state message is
-    // published immediately after that node's 10 discovery configs, in the
+    // published immediately after that node's discovery configs, in the
     // same synchronous burst. Home Assistant needs to finish processing a
     // discovery config -- creating the entity and subscribing to its state
     // topic -- before it can receive anything published to that topic; a
@@ -667,7 +726,8 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     display_.showLines(buildForwardedSummary(reading, route.topic));
 }
 
-void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSession) {
+void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSession,
+                                       uint32_t orderSeq) {
     unsigned long now = clock_.millis();
     NodePresence& p = presenceByNode_[toLowerAscii(reading.id)];
     // Learn only from a packet that arrived while the node was still
@@ -676,13 +736,13 @@ void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSe
     // timeout). The last credible interval is kept instead.
     bool onTime = p.state == Availability::Online &&
                   now - p.lastRxMs <= nodeOfflineAfterMs(p.intervalMs, p.lowBattery);
-    if (onTime && sameSession && p.hasSeq && reading.seq > p.lastSeq) {
+    if (onTime && sameSession && p.hasSeq && orderSeq > p.lastSeq) {
         // Per seq step, so a lost packet in between does not stretch it.
-        unsigned long interval = (now - p.lastRxMs) / (reading.seq - p.lastSeq);
+        unsigned long interval = (now - p.lastRxMs) / (orderSeq - p.lastSeq);
         if (interval > 0) p.intervalMs = interval;
     }
     p.lastRxMs = now;
-    p.lastSeq = reading.seq;
+    p.lastSeq = orderSeq;
     p.hasSeq = reading.hasSeq;
     p.lowBattery = reading.lowBattery;
     if (p.state != Availability::Online) setNodeAvailability(reading.id, true);

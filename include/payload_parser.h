@@ -60,6 +60,10 @@ struct SensorReading {
     // when it actually changes, so an absent "sw" on every later packet is
     // "nothing new to report", not "clear what you had".
     std::optional<std::string> swVersion;
+    // v2 binary frames (flag bit 3): a non-zero id the node draws once per
+    // cold boot and keeps through deep sleep. A new id means the node lost
+    // power, whatever its counters say. Absent on v1 frames and JSON.
+    std::optional<uint32_t> sessionId;
 };
 
 enum class ParseError {
@@ -290,6 +294,9 @@ struct LinkQuality {
     int rssi = 0;
     std::optional<float> snr;
     std::optional<float> lossPct;
+    // Session changes observed for a v2 node since this gateway started
+    // ("sess_chg"); empty (null) for nodes that never sent a session id.
+    std::optional<uint32_t> sessionChanges;
 };
 
 // Packet loss for one node over its last kWindow expected packets, from
@@ -319,7 +326,7 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading,
                                      const std::string& topic);
 
 // Number of Home Assistant entities (discovery configs) per sensor node.
-constexpr size_t kNodeDiscoveryEntityCount = 10;
+constexpr size_t kNodeDiscoveryEntityCount = 11;
 
 // Home Assistant MQTT-discovery configs for one sensor node (temperature,
 // humidity, battery voltage, signal, boot count, sequence, low-battery,
