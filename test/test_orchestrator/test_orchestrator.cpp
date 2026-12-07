@@ -1708,6 +1708,48 @@ static void test_begin_prunes_versions_of_unapproved_nodes(void) {
     TEST_ASSERT_EQUAL_INT(1, store.nodeVersionsSaveCount);  // nothing left to prune
 }
 
+// Review on PR #41: the allowlist matches ids case-insensitively, so a node
+// heard as "Kitchen" may be approved as "kitchen". Approval must still
+// release its pending slot and persist its version, under the spelling the
+// packets use (that is what discovery and topics are keyed by).
+static void test_approval_with_other_case_persists_version_and_frees_slot(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("");
+    FakeDisplay display;
+    FakeClock clock;
+    {
+        gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                                   "LoRaGateway", "lora/incoming");
+        orchestrator.begin();
+        loRa.push(R"({"id":"Kitchen","t":20.0,"h":40.0,"v":4.0,"boot":1,"seq":1,"sw":"abc1234"})");
+        orchestrator.tick();
+        TEST_ASSERT_EQUAL_UINT32(1, orchestrator.pendingNodeIds().size());
+
+        TEST_ASSERT_TRUE(orchestrator.approveNode("kitchen"));
+        TEST_ASSERT_EQUAL_UINT32(0, orchestrator.pendingNodeIds().size());
+        TEST_ASSERT_TRUE(store.nodeVersionsCsv_.find("Kitchen=abc1234") != std::string::npos);
+    }
+
+    // Gateway restart: the version survives and is used by discovery, and
+    // topics and unique ids are unchanged (lowercased id, as before).
+    gateway::GatewayOrchestrator restarted(wifi, loRa, mqtt, store, display, clock,
+                                           "LoRaGateway", "lora/incoming");
+    restarted.begin();
+    TEST_ASSERT_TRUE(store.nodeVersionsCsv_.find("Kitchen=abc1234") != std::string::npos);
+    mqtt.published.clear();
+    loRa.push(R"({"id":"Kitchen","t":20.5,"h":41.0,"v":4.0,"boot":2,"seq":2})");
+    restarted.tick();
+    TEST_ASSERT_EQUAL_UINT32(kD + 1, mqtt.published.size());
+    TEST_ASSERT_TRUE(mqtt.published[0].payload.find("\"abc1234\"") != std::string::npos);
+    TEST_ASSERT_TRUE(mqtt.published[0].payload.find("lora_kitchen_") != std::string::npos);
+    TEST_ASSERT_EQUAL_STRING("lora/incoming/kitchen", mqtt.published.back().topic.c_str());
+    TEST_ASSERT_EQUAL_UINT32(0, restarted.pendingNodeIds().size());
+}
+
 static const char* const kGatewayStatus = "lora/incoming/gateway/status";
 
 // The fake broker keeps retained state only for publishes it accepted, and a
@@ -2706,6 +2748,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_pending_nodes_are_bounded);
     RUN_TEST(test_pending_node_shown_once);
     RUN_TEST(test_begin_prunes_versions_of_unapproved_nodes);
+    RUN_TEST(test_approval_with_other_case_persists_version_and_frees_slot);
 
     return UNITY_END();
 }

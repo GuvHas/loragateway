@@ -182,18 +182,30 @@ void GatewayOrchestrator::clearDiscoveredNodes() {
 bool GatewayOrchestrator::approveNode(const std::string& id) {
     if (!allowList_.approve(id)) return false;
     store_.saveAllowListCsv(allowList_.toCsv());
-    pendingNodes_.erase(id);
-    // The version the node announced while pending (often only on its first
-    // packets) is persisted now that it is approved.
-    auto version = pendingVersions_.find(id);
-    if (version != pendingVersions_.end()) {
-        auto known = swVersionByNode_.find(id);
-        if (known == swVersionByNode_.end() || known->second != version->second) {
-            swVersionByNode_[id] = version->second;
-            store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
+    // The allowlist matches ids case-insensitively, so a node heard as
+    // "Kitchen" may be approved as "kitchen". Release every pending spelling
+    // of the id, and persist the version the node announced while pending
+    // (often only on its first packets) under the packet's spelling, which
+    // is what ingestion and discovery look it up by.
+    const std::string approvedId = toLowerAscii(id);
+    bool versionsChanged = false;
+    for (auto it = pendingNodes_.begin(); it != pendingNodes_.end();) {
+        if (toLowerAscii(*it) != approvedId) {
+            ++it;
+            continue;
         }
-        pendingVersions_.erase(version);
+        auto version = pendingVersions_.find(*it);
+        if (version != pendingVersions_.end()) {
+            auto known = swVersionByNode_.find(*it);
+            if (known == swVersionByNode_.end() || known->second != version->second) {
+                swVersionByNode_[*it] = version->second;
+                versionsChanged = true;
+            }
+            pendingVersions_.erase(version);
+        }
+        it = pendingNodes_.erase(it);
     }
+    if (versionsChanged) store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
     presenceByNode_[toLowerAscii(id)].lastRxMs = clock_.millis();
     return true;
 }
