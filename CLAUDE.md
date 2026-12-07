@@ -212,10 +212,6 @@ to save one byte.
   brownout), its packets stay below the old watermark until `boot` passes it;
   removing and re-approving the node on `/devices` clears the watermark
   (case-insensitively). Automatic recovery needs a protocol change.
-- **`sw` is captured before the pending check and before deduplication,** and
-  persisted under the `swver` Preferences key. A node sends it on only a few
-  packets, often before it is approved.
-  turn indefinitely.
 - **`sw` is captured before deduplication, and for pending nodes too.** A
   node sends it on only a few packets, often before it is approved. Approved
   nodes' versions are persisted under the `swver` Preferences key; a pending

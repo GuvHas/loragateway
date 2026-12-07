@@ -448,7 +448,6 @@ void publishGatewayStatus() {
   stats.wifiDisconnectReason = lastWifiDisconnectReason.load(std::memory_order_relaxed);
   stats.rxRingDrops = loRaReceiver.droppedByIsr();
   stats.resetReason = static_cast<int>(esp_reset_reason());
-  stats.wifiDisconnectReason = lastWifiDisconnectReason;
   stats.radioReady = radioReady;
 
   gateway::MqttMessage msg = gateway::buildGatewayStatusMessage(currentGatewayIdentity(), stats);
