@@ -245,7 +245,18 @@ struct GatewayStats {
     // esp_reset_reason_t of the current boot (e.g. 1 power-on, 6 task
     // watchdog, 9 brownout).
     int resetReason = 0;
+    // False while LoRa.begin() keeps failing (see radioInitDue()).
+    bool radioReady = false;
 };
+
+// How often main.cpp retries a failed LoRa.begin() from loop(). Failing
+// once must not stop setup(): WiFi, MQTT and OTA stay up for diagnosis.
+constexpr uint32_t kRadioInitRetryMs = 30000;
+
+// Whether main.cpp should (re)try radio init now. `attempted` is false
+// before the first try; `lastAttemptMs`/`nowMs` are millis() values, so the
+// unsigned subtraction survives the 49.7-day wrap.
+bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t nowMs);
 
 // The gateway's own firmware version, embedded as "sw" in its HA discovery
 // device block (see buildGatewayDiscoveryMessages() and
