@@ -1684,6 +1684,43 @@ static void test_remove_node_clear_is_not_undone_by_queued_reading(void) {
     TEST_ASSERT_EQUAL_UINT32(0, mqtt.retained.count(kState));
 }
 
+// Audit 2026-12-07: after a battery swap whose boot==1 packet was missed,
+// the node's packets sit below the old watermark and are dropped. Removing
+// and re-approving the node must recover it, so removeNode() clears the
+// watermark -- case-insensitively, like the allowlist, because the map is
+// keyed by the packet's spelling of the id.
+static void test_remove_node_clears_dedup_watermark(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    loRa.push(R"({"id":"Kitchen","t":22.5,"h":45.0,"v":4.1,"boot":2000,"seq":2000,"lb":0,"err":"none"})");
+    orchestrator.tick();
+    const size_t beforeSwap = mqtt.published.size();
+    // Battery swap, first packet (boot 1) missed: boot 2 is below the
+    // watermark and is dropped as a duplicate.
+    const char* kAfterSwap = R"({"id":"Kitchen","t":21.0,"h":44.0,"v":4.1,"boot":2,"seq":2,"lb":0,"err":"none"})";
+    loRa.push(kAfterSwap);
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(beforeSwap, mqtt.published.size());
+
+    TEST_ASSERT_TRUE(orchestrator.removeNode("kitchen"));
+    TEST_ASSERT_TRUE(orchestrator.approveNode("kitchen"));
+    const size_t afterReapprove = mqtt.published.size();
+    loRa.push(kAfterSwap);
+    orchestrator.tick();
+    TEST_ASSERT_TRUE(mqtt.published.size() > afterReapprove);
+    TEST_ASSERT_TRUE(mqtt.published.back().payload.find("\"seq\":2,") != std::string::npos);
+}
+
 static const char* const kGatewayStatus = "lora/incoming/gateway/status";
 
 // The fake broker keeps retained state only for publishes it accepted, and a
@@ -2680,6 +2717,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_availability_ignores_id_case);
     RUN_TEST(test_retained_state_never_moves_backward_after_failed_publish);
     RUN_TEST(test_remove_node_clear_is_not_undone_by_queued_reading);
+    RUN_TEST(test_remove_node_clears_dedup_watermark);
 
     return UNITY_END();
 }

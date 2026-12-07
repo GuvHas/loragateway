@@ -186,7 +186,23 @@ bool GatewayOrchestrator::removeNode(const std::string& id) {
     // rather than inheriting whatever firmware version the old device last
     // reported under this id.
     swVersionByNode_.erase(id);
-    lossByNode_.erase(id);
+    // The dedup watermark and loss window are keyed by the packet's spelling
+    // of the id, while the allowlist matches case-insensitively. Clearing
+    // the watermark lets remove + re-approve recover a node whose counters
+    // restarted without the gateway seeing its boot == 1 packet (a missed
+    // first packet after a battery swap or brownout).
+    const std::string removedId = toLowerAscii(id);
+    auto eraseIdAnyCase = [&removedId](auto& byNode) {
+        for (auto it = byNode.begin(); it != byNode.end();) {
+            if (toLowerAscii(it->first) == removedId) {
+                it = byNode.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    eraseIdAnyCase(lastSeenByNode_);
+    eraseIdAnyCase(lossByNode_);
     presenceByNode_.erase(toLowerAscii(id));
     store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
     if (nameByNode_.erase(id) > 0) store_.saveNodeNamesCsv(serializeNodeVersions(nameByNode_));
