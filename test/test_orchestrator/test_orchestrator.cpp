@@ -2094,6 +2094,47 @@ static void test_restart_command_sets_restart_requested_flag(void) {
     TEST_ASSERT_TRUE(orchestrator.restartRequested());
 }
 
+// Audit 2026-12-07: if clearing the retained command fails, the broker may
+// redeliver PRESS on every subscribe, turning one write failure into a
+// reboot loop. Restart only after the clear was written.
+static void test_restart_command_waits_for_successful_clear(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    FakeStore store;
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+    orchestrator.tick();
+
+    const char* kCmd = "lora/incoming/gateway/command/restart";
+    mqtt.failNextPublishes[kCmd] = 1;
+    mqtt.simulateIncomingMessage(kCmd, "PRESS");
+    TEST_ASSERT_FALSE(orchestrator.restartRequested());
+
+    mqtt.simulateIncomingMessage(kCmd, "PRESS");  // operator retries
+    TEST_ASSERT_TRUE(orchestrator.restartRequested());
+}
+
+// Audit 2026-12-07: gateway discovery was marked sent even when a write
+// failed, leaving an entity missing for the session. publishAllRetained()
+// reports whether every message went out, stopping at the first failure.
+static void test_publish_all_retained_reports_failure(void) {
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    std::vector<gateway::MqttMessage> msgs{{"a", "1"}, {"b", "2"}, {"c", "3"}};
+    mqtt.failNextPublishes["b"] = 1;
+    TEST_ASSERT_FALSE(gateway::publishAllRetained(mqtt, msgs));
+    TEST_ASSERT_EQUAL_UINT32(1, mqtt.publishLog.size());  // stopped at "b"
+
+    TEST_ASSERT_TRUE(gateway::publishAllRetained(mqtt, msgs));
+    TEST_ASSERT_EQUAL_UINT32(4, mqtt.publishLog.size());
+    TEST_ASSERT_EQUAL_STRING("3", mqtt.retained["c"].c_str());
+}
+
 static void test_restart_command_ignores_unexpected_payload(void) {
     FakeWifiRadio wifi;
     wifi.connected_ = true;
@@ -2680,6 +2721,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_availability_ignores_id_case);
     RUN_TEST(test_retained_state_never_moves_backward_after_failed_publish);
     RUN_TEST(test_remove_node_clear_is_not_undone_by_queued_reading);
+    RUN_TEST(test_restart_command_waits_for_successful_clear);
+    RUN_TEST(test_publish_all_retained_reports_failure);
 
     return UNITY_END();
 }
