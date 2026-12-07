@@ -208,7 +208,10 @@ to save one byte.
   `(boot, seq)` watermark lives in RAM. A reflashed node restarts at 1, below
   the watermark, and was dropped until the gateway restarted. Do not widen the
   reset to any change in `boot`: that lets two old packets be replayed in
-  turn indefinitely.
+  turn indefinitely. If a node's `boot == 1` packet is missed (battery swap,
+  brownout), its packets stay below the old watermark until `boot` passes it;
+  removing and re-approving the node on `/devices` clears the watermark
+  (case-insensitively). Automatic recovery needs a protocol change.
 - **`sw` is captured before the pending check and before deduplication,** and
   persisted under the `swver` Preferences key. A node sends it on only a few
   packets, often before it is approved.
@@ -270,6 +273,5 @@ Check in this order:
 
 - `removeNode()` does not clear the node's retained discovery configs, so the
   device stays in Home Assistant.
-- `removeNode()` does not clear the node's deduplication watermark.
 - Nothing is sent from the gateway to a node. `gatewayCommandTopic()` reserves
   the topic shape for it.
