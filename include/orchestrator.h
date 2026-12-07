@@ -51,6 +51,12 @@ public:
     // (both once per outer loop() iteration) are never starved.
     static constexpr size_t kMaxPacketsPerTick = 20;
 
+    // Bound on unapproved node ids held for the /devices page. Ids beyond it
+    // are ignored until one is approved or the gateway restarts, so a stream
+    // of unknown ids (misconfigured nodes, bit errors that pass CRC) cannot
+    // grow RAM without limit.
+    static constexpr size_t kMaxPendingNodes = 32;
+
     static constexpr unsigned long kDefaultMqttReconnectBackoffMs = 5000;
     static constexpr unsigned long kDefaultWifiReconnectBackoffMs = 10000;
 
@@ -196,6 +202,10 @@ private:
 
     AllowList allowList_;
     std::set<std::string> pendingNodes_;
+    // Last "sw" reported by each pending node. RAM only: it is persisted to
+    // swVersionByNode_ when the node is approved, so an unapproved id never
+    // causes a flash write.
+    std::map<std::string, std::string> pendingVersions_;
     std::set<std::string> discoveredNodes_;
     // Node id -> number of its discovery messages not yet confirmed
     // published. Absent from both this map and discoveredNodes_ means

@@ -209,9 +209,15 @@ to save one byte.
   the watermark, and was dropped until the gateway restarted. Do not widen the
   reset to any change in `boot`: that lets two old packets be replayed in
   turn indefinitely.
-- **`sw` is captured before the pending check and before deduplication,** and
-  persisted under the `swver` Preferences key. A node sends it on only a few
-  packets, often before it is approved.
+- **`sw` is captured before deduplication, and for pending nodes too.** A
+  node sends it on only a few packets, often before it is approved. Approved
+  nodes' versions are persisted under the `swver` Preferences key; a pending
+  node's version stays in RAM (`pendingVersions_`) and is persisted by
+  `approveNode()`, so unapproved ids never cause a flash write. `begin()`
+  prunes stored versions of ids that are not approved.
+- **Pending nodes are bounded** at `kMaxPendingNodes` (32). Further unknown
+  ids are ignored until one is approved or the gateway restarts. The OLED
+  shows a pending node only the first time it is heard.
 - **Do not overwrite `pendingDiscoveryCount_` while a batch is queued.** A
   version change during a batch goes into `pendingRediscovery_` and is
   republished when the batch completes.

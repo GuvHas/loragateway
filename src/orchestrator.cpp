@@ -138,6 +138,18 @@ GatewayOrchestrator::GatewayOrchestrator(IWifiRadio& wifi, ILoRaReceiver& loRa, 
 void GatewayOrchestrator::begin() {
     allowList_ = AllowList(store_.loadAllowListCsv());
     swVersionByNode_ = parseNodeVersions(store_.loadNodeVersionsCsv());
+    // Firmware before 2026-12 persisted versions of nodes that were never
+    // approved. Drop those once; afterwards only approved nodes are stored.
+    bool pruned = false;
+    for (auto it = swVersionByNode_.begin(); it != swVersionByNode_.end();) {
+        if (!allowList_.isAllowed(it->first)) {
+            it = swVersionByNode_.erase(it);
+            pruned = true;
+        } else {
+            ++it;
+        }
+    }
+    if (pruned) store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
     nameByNode_ = parseNodeNames(store_.loadNodeNamesCsv());
     unsigned long now = clock_.millis();
     for (const auto& id : allowList_.entries()) {
@@ -171,6 +183,17 @@ bool GatewayOrchestrator::approveNode(const std::string& id) {
     if (!allowList_.approve(id)) return false;
     store_.saveAllowListCsv(allowList_.toCsv());
     pendingNodes_.erase(id);
+    // The version the node announced while pending (often only on its first
+    // packets) is persisted now that it is approved.
+    auto version = pendingVersions_.find(id);
+    if (version != pendingVersions_.end()) {
+        auto known = swVersionByNode_.find(id);
+        if (known == swVersionByNode_.end() || known->second != version->second) {
+            swVersionByNode_[id] = version->second;
+            store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
+        }
+        pendingVersions_.erase(version);
+    }
     presenceByNode_[toLowerAscii(id)].lastRxMs = clock_.millis();
     return true;
 }
@@ -520,14 +543,23 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
 
     const SensorReading& reading = parsed.reading;
 
-    // Captured and persisted regardless of approval state, before the
-    // Pending-node early return below: a brand new node's very first packet
-    // is itself a cold boot and the only opportunity to learn its real
-    // version before approval, since every packet after that (once it's
-    // already running) omits "sw" -- capturing this only after the Pending
-    // check would mean a node approved after its cold-boot packet never gets
-    // credited with the version it already announced (Codex review on PR
-    // #23). Most packets carry no "sw" at all, and that must leave whatever's
+    RoutingResult route = decideRoute(reading.id, baseTopic_, allowList_);
+
+    if (route.decision == RouteDecision::Pending) {
+        // A node's "sw" often arrives only on its first packets, before it
+        // is approved, so it is kept here (RAM only, see pendingVersions_)
+        // and persisted by approveNode(). Unknown ids beyond
+        // kMaxPendingNodes are ignored, and the OLED is woken only the first
+        // time an id is heard.
+        const bool known = pendingNodes_.count(reading.id) != 0;
+        if (!known && pendingNodes_.size() >= kMaxPendingNodes) return;
+        pendingNodes_.insert(reading.id);
+        if (reading.swVersion) pendingVersions_[reading.id] = *reading.swVersion;
+        if (!known) display_.showLines({"New device: " + reading.id, "Approve via /devices"});
+        return;
+    }
+
+    // Most packets carry no "sw" at all, and that must leave whatever's
     // already known untouched -- an absent optional here means "nothing new
     // to report", never "clear it". Only a value that's actually different
     // from what's stored (a real flash/battery-swap cold boot, not a
@@ -539,14 +571,6 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     if (swChanged) {
         swVersionByNode_[reading.id] = *reading.swVersion;
         store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
-    }
-
-    RoutingResult route = decideRoute(reading.id, baseTopic_, allowList_);
-
-    if (route.decision == RouteDecision::Pending) {
-        pendingNodes_.insert(reading.id);
-        display_.showLines({"New device: " + reading.id, "Approve via /devices"});
-        return;
     }
 
     bool discoveryInFlight = pendingDiscoveryCount_.find(reading.id) != pendingDiscoveryCount_.end();
