@@ -624,6 +624,32 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
     }
 }
 
+// Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
+// watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
+// now retried from loop() every kRadioInitRetryMs.
+static void test_radio_init_due(void) {
+    const uint32_t r = kRadioInitRetryMs;
+    TEST_ASSERT_TRUE(radioInitDue(false, false, 0, 0));          // first attempt
+    TEST_ASSERT_FALSE(radioInitDue(true, false, 0, 0));          // already up
+    TEST_ASSERT_FALSE(radioInitDue(false, true, 1000, 1000 + r - 1));
+    TEST_ASSERT_TRUE(radioInitDue(false, true, 1000, 1000 + r));
+    // millis() wrap
+    TEST_ASSERT_TRUE(radioInitDue(false, true, 0xFFFFFFF0u, r));
+    TEST_ASSERT_FALSE(radioInitDue(false, true, 0xFFFFFFF0u, 5));
+}
+
+static void test_status_message_reports_radio_state(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    GatewayStats stats;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_FALSE(doc["radio_ok"].as<bool>());
+    stats.radioReady = true;
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_TRUE(doc["radio_ok"].as<bool>());
+}
+
 static void test_build_gateway_status_message(void) {
     GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
     GatewayStats stats;
@@ -1125,6 +1151,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_node_offline_after_allows_for_missed_reports_and_critical_sleep);
     RUN_TEST(test_radio_profile_matches_nodes);
     RUN_TEST(test_build_gateway_status_message);
+    RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();
 }

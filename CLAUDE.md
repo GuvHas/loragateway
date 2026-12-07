@@ -249,6 +249,11 @@ to save one byte.
   WiFi recovery is paused; after it closes, recovery backs off from 10 s to
   60 s, makes every third attempt `IWifiRadio::hardReset()`, and requests a
   restart after 10 minutes offline.
+- **A radio fault must not stop the gateway.** `setup()` used to spin in
+  `while (1)` when `LoRa.begin()` failed, starving the watchdog into a boot
+  loop before WiFi, MQTT or OTA came up. `serviceRadio()` now retries every
+  `kRadioInitRetryMs` (30 s) from `loop()` and `radio_ok` in the status
+  shows the state.
 - **Boot-time WiFi connect must finish inside the watchdog.** WiFiManager's
   default connect timeout falls back to 60 s; it is set to 15 s.
 
