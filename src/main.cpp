@@ -541,6 +541,8 @@ void setup() {
 #if LOG_LEVEL > 0
   Serial.begin(115200);
 #endif
+  // WiFiManager logs straight to Serial; quiet below the debug level.
+  wm.setDebugOutput(gateway::wifiManagerDebugEnabled(LOG_LEVEL));
 
   setupWatchdog();
 

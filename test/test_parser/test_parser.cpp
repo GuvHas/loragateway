@@ -672,6 +672,12 @@ static void test_log_levels(void) {
     TEST_ASSERT_TRUE(logLevelAllows(2, kLogInfo));
     TEST_ASSERT_FALSE(logLevelAllows(2, kLogDebug));
     TEST_ASSERT_TRUE(logLevelAllows(3, kLogDebug));
+    // WiFiManager prints its own debug output straight to Serial; it is on
+    // only at the debug level, so 1 and 2 really are quiet (Codex on #54).
+    TEST_ASSERT_FALSE(wifiManagerDebugEnabled(0));
+    TEST_ASSERT_FALSE(wifiManagerDebugEnabled(1));
+    TEST_ASSERT_FALSE(wifiManagerDebugEnabled(2));
+    TEST_ASSERT_TRUE(wifiManagerDebugEnabled(3));
 }
 
 

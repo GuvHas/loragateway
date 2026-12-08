@@ -199,7 +199,8 @@ drops.
 
 Build with `-D LOG_LEVEL=<n>` to make the serial console quieter: 0 prints
 nothing, 1 only errors (radio init failed, OTA error, restart), 2 also WiFi
-and settings status, 3 (the default) also every forwarded packet.
+and settings status, 3 (the default) also every forwarded packet and
+WiFiManager's own debug output.
 
 ## Architecture
 
