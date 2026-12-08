@@ -2,6 +2,8 @@
 
 #include <string>
 
+#include <ArduinoJson.h>
+
 #include "fakes.h"
 #include "orchestrator.h"
 
@@ -1615,6 +1617,181 @@ static void test_reconnect_publishes_node_availability_before_gateway_online(voi
     TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.availability[1].payload.c_str());
 }
 
+// ---------------------------------------------------------------------
+// v2 session ids (binary frame flag bit 3)
+// ---------------------------------------------------------------------
+
+namespace {
+
+std::string v2Frame(uint32_t boot, uint32_t seq, uint32_t session, int16_t tenthsC = 215) {
+    std::string f;
+    auto u8 = [&](uint32_t b) { f.push_back(static_cast<char>(b & 0xFF)); };
+    u8(0xC1); u8(0x08);
+    const std::string id = "kitchen";
+    u8(id.size()); f += id;
+    u8(boot); u8(boot >> 8); u8(boot >> 16);
+    u8(seq); u8(seq >> 8); u8(seq >> 16);
+    u8(static_cast<uint16_t>(tenthsC)); u8(static_cast<uint16_t>(tenthsC) >> 8);
+    u8(552 & 0xFF); u8(552 >> 8);
+    u8(190);
+    u8(session); u8(session >> 8); u8(session >> 16); u8(session >> 24);
+    return f;
+}
+
+struct SessionRig {
+    FakeWifiRadio wifi;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    FakeStore store{"kitchen"};
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator{wifi, loRa, mqtt, store, display, clock,
+                                              "LoRaGateway", "lora/incoming"};
+    SessionRig() {
+        wifi.connected_ = true;
+        mqtt.connected_ = true;
+        orchestrator.begin();
+    }
+    void send(const std::string& data) {
+        clock.advance(5 * 60 * 1000UL);
+        loRa.push(data);
+        orchestrator.tick();
+    }
+    StaticJsonDocument<512> state() {
+        StaticJsonDocument<512> doc;
+        deserializeJson(doc, mqtt.retained["lora/incoming/kitchen"]);
+        return doc;
+    }
+    size_t publishedCount() const { return mqtt.published.size(); }
+};
+
+}  // namespace
+
+// The decisive v2 case: a battery swap whose first transmission was missed.
+// The node's counters restart far below the old ones, but the new session id
+// is accepted at once, availability is restored, the loss window restarts
+// and the change is counted.
+static void test_v2_new_session_accepted_after_missed_first_packet(void) {
+    SessionRig rig;
+    rig.send(v2Frame(2000, 2000, 0xAAAA0001));
+    rig.send(v2Frame(2001, 2002, 0xAAAA0001));  // one lost packet in the window
+    TEST_ASSERT_EQUAL_UINT32(0, rig.state()["sess_chg"].as<uint32_t>());  // baseline
+    TEST_ASSERT_TRUE(rig.state()["loss"].as<float>() > 0.0f);
+
+    rig.mqtt.connected_ = true;
+    rig.clock.advance(60 * 60 * 1000UL);  // node silent while swapped: goes offline
+    rig.orchestrator.tick();
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability("lora/incoming/kitchen/availability").c_str());
+
+    rig.send(v2Frame(2, 2, 0xBBBB0002));  // boot 1 was missed
+    auto doc = rig.state();
+    TEST_ASSERT_EQUAL_UINT32(2, doc["seq"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(1, doc["sess_chg"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, doc["loss"].as<float>());
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability("lora/incoming/kitchen/availability").c_str());
+}
+
+// A delayed packet from the retired session must leave the retained
+// reading, availability and loss window untouched.
+static void test_v2_packet_from_retired_session_is_dropped(void) {
+    SessionRig rig;
+    rig.send(v2Frame(10, 10, 0x0000AAAA));
+    rig.send(v2Frame(2, 2, 0x0000BBBB));
+    const std::string before = rig.mqtt.retained["lora/incoming/kitchen"];
+    const size_t published = rig.publishedCount();
+
+    rig.send(v2Frame(11, 11, 0x0000AAAA, 300));
+    TEST_ASSERT_EQUAL_UINT32(published, rig.publishedCount());
+    TEST_ASSERT_EQUAL_STRING(before.c_str(), rig.mqtt.retained["lora/incoming/kitchen"].c_str());
+
+    rig.send(v2Frame(3, 3, 0x0000BBBB));  // current session carries on normally
+    TEST_ASSERT_EQUAL_UINT32(3, rig.state()["seq"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, rig.state()["loss"].as<float>());
+    TEST_ASSERT_EQUAL_UINT32(1, rig.state()["sess_chg"].as<uint32_t>());
+}
+
+// Four retired sessions are remembered per node, plus the current one.
+static void test_v2_remembers_four_retired_sessions(void) {
+    SessionRig rig;
+    for (uint32_t s = 1; s <= 6; ++s) rig.send(v2Frame(1, 1, 0x100 + s));  // current 0x106
+    const size_t published = rig.publishedCount();
+    for (uint32_t s = 2; s <= 5; ++s) rig.send(v2Frame(1, 50, 0x100 + s));  // retired: dropped
+    TEST_ASSERT_EQUAL_UINT32(published, rig.publishedCount());
+    TEST_ASSERT_EQUAL_UINT32(5, rig.state()["sess_chg"].as<uint32_t>());
+}
+
+// Within a session, order comes from seq alone (24-bit, with wrap); boot is
+// not used, and duplicates or older seqs are dropped.
+static void test_v2_same_session_orders_by_seq_with_wrap(void) {
+    SessionRig rig;
+    rig.send(v2Frame(5, 0xFFFFFE, 0x1234));
+    const size_t base = rig.publishedCount();
+    rig.send(v2Frame(5, 0xFFFFFE, 0x1234));  // duplicate
+    rig.send(v2Frame(9, 0xFFFFFD, 0x1234));  // older seq, higher boot: still old
+    TEST_ASSERT_EQUAL_UINT32(base, rig.publishedCount());
+
+    rig.send(v2Frame(6, 0x000001, 0x1234));  // wrapped: 0xFFFFFF and 0 lost
+    TEST_ASSERT_EQUAL_UINT32(base + 1, rig.publishedCount());
+    auto doc = rig.state();
+    TEST_ASSERT_EQUAL_UINT32(1, doc["seq"].as<uint32_t>());
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 50.0f, doc["loss"].as<float>());  // 2 of 4 expected
+    TEST_ASSERT_EQUAL_UINT32(0, doc["sess_chg"].as<uint32_t>());
+
+    rig.send(v2Frame(1, 0x000002, 0x1234));  // lower boot, newer seq: accepted
+    TEST_ASSERT_EQUAL_UINT32(base + 2, rig.publishedCount());
+}
+
+// Once a node speaks v2, a v1 packet from it is stale (sent before the
+// reflash) and must not reset tracking or revive an old reading. The
+// deliberate downgrade path is remove + re-approve on /devices.
+static void test_v2_node_ignores_v1_packets_until_removed(void) {
+    SessionRig rig;
+    rig.send(v2Frame(3, 3, 0xCAFE));
+    const std::string before = rig.mqtt.retained["lora/incoming/kitchen"];
+    const size_t published = rig.publishedCount();
+
+    const char* v1 = R"({"id":"kitchen","t":19.0,"h":40.0,"v":4.0,"boot":1,"seq":1,"lb":0,"err":"none"})";
+    rig.send(v1);
+    TEST_ASSERT_EQUAL_UINT32(published, rig.publishedCount());
+    TEST_ASSERT_EQUAL_STRING(before.c_str(), rig.mqtt.retained["lora/incoming/kitchen"].c_str());
+
+    TEST_ASSERT_TRUE(rig.orchestrator.removeNode("Kitchen"));
+    TEST_ASSERT_TRUE(rig.orchestrator.approveNode("kitchen"));
+    rig.send(v1);
+    auto doc = rig.state();
+    TEST_ASSERT_EQUAL_UINT32(1, doc["seq"].as<uint32_t>());
+    TEST_ASSERT_TRUE(doc["sess_chg"].isNull());  // a v1 node again
+}
+
+// The downgrade path also clears the legacy (v1) watermark: a node that ran
+// v1 up to (2000, 2000), then v2, then is reflashed back to v1 restarts its
+// counters low, and boot need not be 1 if its first packet was missed.
+// Remove + re-approve must let that v1 packet through.
+static void test_v2_downgrade_clears_legacy_watermark(void) {
+    SessionRig rig;
+    rig.send(R"({"id":"kitchen","t":20.0,"h":40.0,"v":4.0,"boot":2000,"seq":2000,"lb":0,"err":"none"})");
+    TEST_ASSERT_EQUAL_UINT32(2000, rig.state()["seq"].as<uint32_t>());
+    rig.send(v2Frame(3, 3, 0xCAFE));
+    TEST_ASSERT_EQUAL_UINT32(3, rig.state()["seq"].as<uint32_t>());
+
+    TEST_ASSERT_TRUE(rig.orchestrator.removeNode("kitchen"));
+    TEST_ASSERT_TRUE(rig.orchestrator.approveNode("kitchen"));
+    rig.send(R"({"id":"kitchen","t":21.0,"h":41.0,"v":4.0,"boot":2,"seq":2,"lb":0,"err":"none"})");
+    auto doc = rig.state();
+    TEST_ASSERT_EQUAL_UINT32(2, doc["seq"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(2, doc["boot"].as<uint32_t>());
+}
+
+// A gateway restart forgets sessions: the first session seen is a baseline
+// and is not counted as a change.
+static void test_v2_first_session_after_gateway_restart_is_baseline(void) {
+    SessionRig rig;
+    rig.send(v2Frame(100, 100, 0xD00D));
+    TEST_ASSERT_EQUAL_UINT32(0, rig.state()["sess_chg"].as<uint32_t>());
+    rig.send(v2Frame(1, 1, 0xF00D));
+    TEST_ASSERT_EQUAL_UINT32(1, rig.state()["sess_chg"].as<uint32_t>());
+}
+
 // Audit 2026-12-07: an unapproved node's "sw" was written to flash on
 // every change, and the pending set had no bound. Pending versions now live
 // in RAM and are persisted on approval.
@@ -2892,6 +3069,13 @@ int main(int argc, char** argv) {
     RUN_TEST(test_pending_node_has_no_availability);
     RUN_TEST(test_remove_node_clears_retained_availability);
     RUN_TEST(test_availability_ignores_id_case);
+    RUN_TEST(test_v2_new_session_accepted_after_missed_first_packet);
+    RUN_TEST(test_v2_packet_from_retired_session_is_dropped);
+    RUN_TEST(test_v2_remembers_four_retired_sessions);
+    RUN_TEST(test_v2_same_session_orders_by_seq_with_wrap);
+    RUN_TEST(test_v2_node_ignores_v1_packets_until_removed);
+    RUN_TEST(test_v2_downgrade_clears_legacy_watermark);
+    RUN_TEST(test_v2_first_session_after_gateway_restart_is_baseline);
     RUN_TEST(test_pending_node_version_is_persisted_only_on_approval);
     RUN_TEST(test_pending_nodes_are_bounded);
     RUN_TEST(test_pending_node_shown_once);

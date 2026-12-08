@@ -56,6 +56,11 @@ public:
     // (both once per outer loop() iteration) are never starved.
     static constexpr size_t kMaxPacketsPerTick = 20;
 
+    // v2 session ids remembered per node besides the current one. A packet
+    // from any of them is a late or replayed packet from an earlier power
+    // cycle and is dropped.
+    static constexpr size_t kRetiredSessions = 4;
+
     // Bound on unapproved node ids held for the /devices page. Ids beyond it
     // are ignored until one is approved or the gateway restarts, so a stream
     // of unknown ids (misconfigured nodes, bit errors that pass CRC) cannot
@@ -177,7 +182,9 @@ private:
     // and friendly name.
     void publishNodeDiscovery(const std::string& nodeId);
     // Per-node availability (see NodePresence below).
-    void notePresence(const SensorReading& reading, bool sameSession);
+    // orderSeq is the packet's position in its session: seq for v1, and for
+    // v2 seq unwrapped past 24 bits.
+    void notePresence(const SensorReading& reading, bool sameSession, uint32_t orderSeq);
     void checkNodeAvailability();
     void markExpiredNodes();
     void setNodeAvailability(const std::string& nodeId, bool online);
@@ -227,6 +234,22 @@ private:
         uint32_t seq = 0;
     };
     std::map<std::string, LastSeen> lastSeenByNode_;
+
+    // v2 nodes (packets with a session id), keyed like lastSeenByNode_.
+    // Kept apart from the v1 watermark: once a node has sent a session id,
+    // its v1 packets are stale and dropped, until removeNode() clears this
+    // (the deliberate downgrade path for a node reflashed to v1). Within a
+    // session, order comes from seq alone (24-bit, wrapping); only a new
+    // session resets it and the loss window. RAM only: after a gateway
+    // restart the first session seen is a baseline, not a change.
+    struct SessionState {
+        uint32_t current = 0;
+        std::deque<uint32_t> retired;  // newest first, at most kRetiredSessions
+        uint32_t lastSeq = 0;          // raw 24-bit seq of the last accepted packet
+        uint32_t orderSeq = 0;         // seq unwrapped within the session
+        uint32_t changes = 0;          // "Observed Session Changes"
+    };
+    std::map<std::string, SessionState> sessionByNode_;
 
     // Node id -> sliding window of the node's last PacketLossWindow::kWindow
     // expected seq numbers, for the "loss" field of its state message.

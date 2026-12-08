@@ -394,7 +394,7 @@ static void test_build_auto_discovery_messages_covers_all_entities(void) {
     std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("Kitchen", gateway);
 
     TEST_ASSERT_EQUAL_UINT32(kNodeDiscoveryEntityCount, messages.size());
-    TEST_ASSERT_EQUAL_UINT32(10, kNodeDiscoveryEntityCount);
+    TEST_ASSERT_EQUAL_UINT32(11, kNodeDiscoveryEntityCount);
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/lora_kitchen_t/config", messages[0].topic.c_str());
 
     // Deserializing (rather than just measuring) a document needs more pool
@@ -728,6 +728,13 @@ static const char* kVectorHealthy =
 static const char* kVectorDhtFailLowBatSw =
     "C1 07 0C 546F6F6C726F6F6D54656D70 010000 010000 0080 FFFF 7D 07 34396135323163";
 
+// v2 additions (flag bit 3): the same readings followed by a 4-byte
+// little-endian session id, 0x12345678. Golden vectors for loratemp.
+static const char* kVectorHealthyV2 =
+    "C1 08 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412";
+static const char* kVectorDhtFailLowBatSwV2 =
+    "C1 0F 0C 546F6F6C726F6F6D54656D70 010000 010000 0080 FFFF 7D 07 34396135323163 78563412";
+
 static void test_binary_healthy_frame_decodes(void) {
     ParseResult result = parseSensorPacket(fromHex(kVectorHealthy));
 
@@ -770,6 +777,69 @@ static void test_binary_negative_temperature_and_24bit_counters(void) {
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 2.0f, *result.reading.batteryVoltage);
     TEST_ASSERT_EQUAL_UINT32(0xABCDEF, result.reading.bootCount);
     TEST_ASSERT_EQUAL_UINT32(0xFFFFFF, result.reading.seq);
+}
+
+static void test_binary_v2_session_id_decodes(void) {
+    ParseResult v1 = parseSensorPacket(fromHex(kVectorHealthy));
+    TEST_ASSERT_TRUE(v1.ok());
+    TEST_ASSERT_FALSE(v1.reading.sessionId.has_value());
+
+    ParseResult v2 = parseSensorPacket(fromHex(kVectorHealthyV2));
+    TEST_ASSERT_TRUE(v2.ok());
+    TEST_ASSERT_TRUE(v2.reading.sessionId.has_value());
+    TEST_ASSERT_EQUAL_HEX32(0x12345678, *v2.reading.sessionId);
+    TEST_ASSERT_EQUAL_STRING("GarageTemp", v2.reading.id.c_str());
+    TEST_ASSERT_EQUAL_UINT32(7, v2.reading.bootCount);
+    TEST_ASSERT_EQUAL_UINT32(4, v2.reading.seq);
+
+    ParseResult v2sw = parseSensorPacket(fromHex(kVectorDhtFailLowBatSwV2));
+    TEST_ASSERT_TRUE(v2sw.ok());
+    TEST_ASSERT_EQUAL_HEX32(0x12345678, *v2sw.reading.sessionId);
+    TEST_ASSERT_EQUAL_STRING("49a521c", v2sw.reading.swVersion->c_str());
+    TEST_ASSERT_TRUE(v2sw.reading.lowBattery);
+}
+
+static void test_binary_v2_session_length_and_zero_rejected(void) {
+    std::string good = fromHex(kVectorHealthyV2);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ParseError::BadFrame),
+                          static_cast<int>(parseSensorPacket(good.substr(0, good.size() - 1)).error));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ParseError::BadFrame),
+                          static_cast<int>(parseSensorPacket(good + std::string(1, '\x01')).error));
+    // Session id 0 is reserved (the node retries a zero draw).
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ParseError::BadFrame),
+                          static_cast<int>(parseSensorPacket(fromHex(
+                              "C1 08 0A 47617261676554656D70 070000 040000 D700 2802 BE 00000000")).error));
+}
+
+static void test_state_message_session_changes(void) {
+    SensorReading r;
+    r.id = "n";
+    LinkQuality link;
+    StaticJsonDocument<512> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
+    TEST_ASSERT_TRUE(doc.containsKey("sess_chg"));
+    TEST_ASSERT_TRUE(doc["sess_chg"].isNull());  // v1 node: unknown
+
+    link.sessionChanges = 3;
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
+    TEST_ASSERT_EQUAL_UINT32(3, doc["sess_chg"].as<uint32_t>());
+}
+
+static void test_discovery_has_observed_session_changes(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    auto messages = buildAutoDiscoveryMessages("kitchen", gateway);
+    const MqttMessage* m = nullptr;
+    for (const auto& msg : messages) {
+        if (msg.topic == "homeassistant/sensor/lora_kitchen_sess_chg/config") m = &msg;
+    }
+    TEST_ASSERT_NOT_NULL(m);
+    StaticJsonDocument<1536> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, m->payload));
+    TEST_ASSERT_EQUAL_STRING("kitchen Observed Session Changes", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("{{ value_json.sess_chg }}", doc["val_tpl"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("diagnostic", doc["ent_cat"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("total_increasing", doc["stat_cla"].as<const char*>());
 }
 
 // The point of the migration: Home Assistant must not be able to tell
@@ -840,10 +910,11 @@ static void test_binary_zero_length_id_rejected(void) {
 }
 
 static void test_binary_unknown_flag_bits_ignored(void) {
-    // Bits 3-7 are reserved: a newer node may set them, and this gateway
-    // must still publish the fields it understands.
+    // Bits 4-7 are reserved: a newer node may set them, and this gateway
+    // must still publish the fields it understands. (Bit 3 is the v2
+    // session id, see test_binary_v2_session_id_decodes.)
     std::string frame = fromHex(kVectorHealthy);
-    frame[1] = static_cast<char>(0xF8);
+    frame[1] = static_cast<char>(0xF0);
     ParseResult result = parseSensorPacket(frame);
     TEST_ASSERT_TRUE(result.ok());
     TEST_ASSERT_FALSE(result.reading.lowBattery);
@@ -1167,6 +1238,10 @@ int main(int argc, char** argv) {
     RUN_TEST(test_node_offline_after_allows_for_missed_reports_and_critical_sleep);
     RUN_TEST(test_radio_profile_matches_nodes);
     RUN_TEST(test_build_gateway_status_message);
+    RUN_TEST(test_binary_v2_session_id_decodes);
+    RUN_TEST(test_binary_v2_session_length_and_zero_rejected);
+    RUN_TEST(test_state_message_session_changes);
+    RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
     RUN_TEST(test_status_message_reports_radio_state);
 

@@ -92,7 +92,7 @@ Little-endian. N is the id length.
 | Offset | Size | Field | Encoding |
 | --- | --- | --- | --- |
 | 0 | 1 | Magic and version | `0xC1` |
-| 1 | 1 | Flags | bit 0 `lb`, bit 1 sensor error (`err` `"dht"`), bit 2 `sw` present; bits 3 to 7 reserved, ignored |
+| 1 | 1 | Flags | bit 0 `lb`, bit 1 sensor error (`err` `"dht"`), bit 2 `sw` present, bit 3 session id present (v2); bits 4 to 7 reserved, ignored |
 | 2 | 1 | N | id length, at least 1 |
 | 3 | N | `id` | ASCII, sanitized like the JSON id |
 | 3+N | 3 | `boot` | uint24 |
@@ -101,6 +101,29 @@ Little-endian. N is the id length.
 | 11+N | 2 | `h` | uint16, 0.1 %; `0xFFFF` is null |
 | 13+N | 1 | `v` | uint8, (mV − 2000) / 10 |
 | 14+N | 1+M | `sw` | only with flag bit 2: length M (at least 1), then ASCII |
+| end | 4 | session id | only with flag bit 3 (v2): uint32, non-zero, after `sw` if present |
+
+**v2 session id.** The node draws a non-zero random id once per cold boot
+and keeps it through deep sleep, so a new id means it lost power whatever its
+counters say. A frame with bit 3 is 4 bytes longer, so gateways before v2
+reject it as `BadFrame`: the gateway ships first. Per node the gateway keeps
+the current session and the last `kRetiredSessions` (4) retired ones, RAM
+only:
+
+- same session: ordered by `seq` alone, 24-bit with wrap (`boot` is not
+  used); a duplicate or older `seq` is dropped;
+- a retired session: dropped (a late packet from an earlier power cycle);
+- a new session: accepted at once, `seq` tracking and the loss window
+  restart, and `sess_chg` ("Observed Session Changes") goes up by one. The
+  first session seen after a gateway restart is a baseline and is not
+  counted, so the count is not a lifetime reset count.
+- Once a node has sent a session id, its v1 packets (JSON or frames without
+  bit 3) are dropped as sent before its reflash. Removing and re-approving
+  the node on `/devices` clears its sessions: that is the downgrade path for
+  a node reflashed back to v1.
+
+v2 nodes keep `boot` (the HA wake counter). Its 4 bytes cost one LoRa
+symbol block or none, depending on the frame length.
 
 The length must match the header exactly, or the frame is rejected
 (`ParseError::BadFrame`) and published on `<base>` as lowercase hex. The hex
@@ -131,7 +154,7 @@ gateway and every node in one session.
 | `<base>/gateway/state` | yes | Gateway diagnostics JSON, including `rx_ring_drops` (packets lost because the receive ring was full, separate from `packets_dropped`, the MQTT queue evictions), `reset_reason` (`esp_reset_reason()`) and `uptime_s` (64-bit timer, no 49.7-day wrap) |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
-| `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (10) entities per node |
+| `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (11) entities per node |
 | `homeassistant/<component>/<gateway slug>_<suffix>/config` | yes | Gateway discovery |
 
 ### Precision in the node state
@@ -157,6 +180,8 @@ to save one byte.
   `null` when the payload has no `seq`. Duplicates do not change it. A gap
   counts as at most 100 lost packets. RAM only, so it also starts over when
   the gateway restarts.
+- `sess_chg` is the node's observed v2 session changes (see "v2 session
+  id"), `null` for v1 nodes.
 - The node increments `seq` once per wake, after its radio starts, and its
   retries reuse it. A wake whose radio fails to start is therefore not counted
   as lost; a wake whose sends all time out is.
@@ -232,7 +257,7 @@ to save one byte.
   broker kept the older reading (seq 12 then 11) while the node looked online.
 - **`tick()` must return in bounded time.** It drains at most 20 packets, and
   the offline queue holds at most 32 messages, dropping the oldest. 32 is
-  enough for two nodes first seen during a broker outage (11 messages each).
+  enough for two nodes first seen during a broker outage (12 messages each).
 - **LoRa receive runs in the DIO0 interrupt.** That code must be `IRAM_ATTR`,
   must not allocate and must not log. `LoRa.onReceive()` takes a plain function
   pointer, hence the static trampoline. PubSubClient's callback is a
