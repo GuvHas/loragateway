@@ -330,13 +330,14 @@ void GatewayOrchestrator::tick() {
             // connection down, in which case connected() stays true but
             // commands would otherwise go unheard until some later,
             // unrelated disconnect/reconnect forced a retry.
-            if (!commandsSubscribed_ || !haStatusSubscribed_) {
+            if (!commandsSubscribed_ || !haStatusSubscribed_ || !gatewayStatusSubscribed_) {
                 subscribeToCommands();
             }
             flushQueue();
         } else {
             commandsSubscribed_ = false;
             haStatusSubscribed_ = false;
+            gatewayStatusSubscribed_ = false;
             reconnected = attemptMqttReconnect();
         }
     } else {
@@ -360,6 +361,7 @@ void GatewayOrchestrator::handleWifiDown() {
     }
     commandsSubscribed_ = false;
     haStatusSubscribed_ = false;
+    gatewayStatusSubscribed_ = false;
 
     if (!wifiRecoveryEnabled_) return;
 
@@ -482,7 +484,19 @@ bool GatewayOrchestrator::subscribeToCommands() {
                 homeAssistantRestarted_ = true;
             });
     }
-    return commandsSubscribed_ && haStatusSubscribed_;
+    if (!gatewayStatusSubscribed_) {
+        // Our own retained status. With a fresh connection the broker may
+        // still hold the previous, dead connection open; when it times that
+        // one out it publishes its last will "offline" here, after this
+        // session already said "online". Every entity depends on this topic,
+        // so a stale "offline" is corrected through sendGatewayOnline(),
+        // which still waits for the nodes' availability.
+        gatewayStatusSubscribed_ = mqtt_.subscribe(
+            availabilityTopic(baseTopic_), [this](const std::string&, const std::string& payload) {
+                if (payload == "offline") gatewayOnlinePending_ = true;
+            });
+    }
+    return commandsSubscribed_ && haStatusSubscribed_ && gatewayStatusSubscribed_;
 }
 
 void GatewayOrchestrator::flushQueue() {
