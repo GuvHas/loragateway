@@ -256,6 +256,11 @@ struct GatewayStats {
     int resetReason = 0;
 };
 
+// Size of each text field in the config portal and its Preferences copy
+// (MQTT server, user, password, base topic, device name), NUL included.
+// It was 40, which cut longer MQTT passwords and hostnames silently.
+constexpr size_t kConfigFieldLength = 64;
+
 // Name for an esp_reset_reason_t value ("power_on", "task_watchdog",
 // "brownout", ...), "unknown" for anything else. Published as
 // `reset_cause` next to the numeric `reset_reason`.
