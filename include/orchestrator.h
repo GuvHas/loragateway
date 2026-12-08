@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -41,8 +42,10 @@ public:
     // Bound on the store-and-forward queue used while MQTT is unreachable.
     // Beyond this, the oldest queued message is dropped to make room for
     // the newest one (see enqueueOrPublish()), and droppedMessageCount()
-    // increments.
-    static constexpr size_t kMaxQueuedMessages = 32;
+    // increments. 40 holds two nodes first seen during a broker outage
+    // (kNodeDiscoveryEntityCount configs plus the reading each, 34) with
+    // some room; each queued discovery config is under 1 KB of heap.
+    static constexpr size_t kMaxQueuedMessages = 40;
 
     // Bound on how many LoRa packets a single tick() will drain from the HAL
     // (see ingestLoRaPacket()). The LoRa link is unauthenticated (a node id
@@ -145,6 +148,19 @@ public:
 
     const AllowList& allowList() const { return allowList_; }
     std::vector<std::string> pendingNodeIds() const;
+
+    // For the /devices page (review O7): when an approved node was last
+    // heard and that packet's link quality. Empty until the node's first
+    // fresh packet since the gateway started (or since it was re-approved).
+    // The id matches case-insensitively.
+    struct NodeLinkSummary {
+        unsigned long msSinceLastRx = 0;
+        int rssi = 0;
+        float snr = 0.0f;
+        std::optional<float> lossPct;
+        bool online = false;
+    };
+    std::optional<NodeLinkSummary> nodeLinkSummary(const std::string& id) const;
 
     unsigned long packetsReceived() const { return packetsReceived_; }
     size_t queuedMessageCount() const { return outboundQueue_.size(); }
@@ -274,6 +290,16 @@ private:
         bool hasSeq = false;
         unsigned long intervalMs = 0;  // 0 = not known yet
         bool lowBattery = false;
+        // Link quality of the last fresh packet, for nodeLinkSummary().
+        bool heard = false;
+        int lastRssi = 0;
+        float lastSnr = 0.0f;
+
+        // The node's own longest gap, from TLV 0x02 on its latest packet
+        // (send-on-change nodes); 0 when that packet had none. Wins over
+        // the learned interval, which such a node's irregular sends would
+        // make too short.
+        unsigned long announcedIntervalMs = 0;
         Availability state = Availability::Unknown;
         // Not yet delivered to MQTT. Availability is state, not an event, so
         // it is not put in the store-and-forward queue (where it would take
@@ -282,6 +308,8 @@ private:
         bool needsSend = false;
     };
     std::map<std::string, NodePresence> presenceByNode_;
+    // The interval the offline timeout is based on: announced, else learned.
+    static unsigned long effectiveIntervalMs(const NodePresence& p);
 
     // Node id -> last "sw" value that node actually reported (see
     // SensorReading::swVersion). A node only sends "sw" on its cold-boot
@@ -294,6 +322,16 @@ private:
     // and republish null for any node not due for another cold boot anytime
     // soon.
     std::map<std::string, std::string> swVersionByNode_;
+
+    // Node id -> last health reported in a frame extension block (reset
+    // reason, fault counters). Nodes send it only now and then, so packets
+    // without it keep these. RAM only: unknown (null) after a gateway
+    // restart until the node's next report. Cleared by removeNode().
+    struct NodeHealth {
+        std::optional<int> resetReason;
+        std::optional<NodeFaultCounters> faults;
+    };
+    std::map<std::string, NodeHealth> healthByNode_;
 
     // Node id -> friendly name set on the /devices page. Persisted via
     // store_.save/loadNodeNamesCsv(). Absent means "use the node id".

@@ -111,7 +111,8 @@ coding rate 4/5, 8-symbol preamble, sync word 0x12, CRC on (all in
 -->
 
 ### Sensors created (per node)
-Battery
+Battery (volts)
+Battery Level (%, estimated from the voltage on a LiPo discharge curve)
 Humidity
 Low Battery
 Signal
@@ -132,12 +133,15 @@ with its next packet. After the gateway restarts, nodes show unavailable
 until their next packet.
 
 ### Diagnostic (per node)
-Boot Count
+Wake Count (wake-ups since the node last lost power; was "Boot Count")
 Error
 Sequence
 SNR (dB, of the node's last packet)
 Packet Loss (%, of the node's last 100 expected packets, from gaps in
 `seq`; starts over when the node loses power or is reflashed)
+Last Reset Reason, Watchdog Resets, Brownouts, Radio Init Failures (from
+nodes with reset reporting; unknown until the node first reports them, and
+after a gateway restart until its next report)
 
 Temperature, Humidity, Battery, Signal and SNR are published with
 `state_class: measurement`, so Home Assistant keeps long-term statistics
@@ -157,21 +161,31 @@ The gateway also publishes its own diagnostic device, covering:
 - Packets Dropped — messages permanently discarded because that queue
   filled up while still offline
 - Uptime
+- Radio RX Buffer Drops — packets lost because the receive buffer was full
+- Radio CRC Errors — packets the radio heard but could not decode intact
+  (interference, collisions, or a node at the edge of range)
+- WiFi Reconnects — how many times WiFi has been recovered since boot
+- WiFi Disconnect Reason — the ESP-IDF reason code of the last disconnect
+- Last Reset Reason — why the gateway last restarted (`power_on`,
+  `software`, `task_watchdog`, `brownout`, ...)
+- Min Free Memory — the lowest free heap since boot, a steadier leak signal
+  than Free Memory
 - A **Restart** button
 
-The gateway state JSON on `<base>/gateway/state` (base topic
-`lora/incoming` by default) also carries `wifi_reconnects` (how many times
-WiFi has been recovered since boot) and `wifi_disc_reason` (the ESP-IDF
-reason code of the last WiFi disconnect). They have no Home Assistant entity
-yet; read them with an MQTT client or a template sensor when chasing WiFi
-drops.
+The counters are published with `state_class: total_increasing` and WiFi
+Signal and both memory sensors with `measurement`, so Home Assistant keeps
+long-term statistics for them.
+
+The gateway publishes these every 60 seconds, and also within 5 seconds of
+each received packet (at most once per 5 seconds), so the packet count in Home
+Assistant follows the radio.
 
 ## Resilience
 
 - **Store-and-forward MQTT queue.** If the MQTT broker is unreachable, LoRa
   readings (and Home Assistant discovery messages) are queued instead of
   dropped, then flushed once the broker is reachable again. The queue is
-  bounded (32 messages); if it fills while still offline, the oldest entry
+  bounded (40 messages); if it fills while still offline, the oldest entry
   is dropped to make room for the newest.
 - **Non-blocking WiFi + MQTT reconnect.** Both connections are retried on
   their own backoff timers without blocking LoRa packet reception, so a
@@ -193,7 +207,10 @@ drops.
 - **Device management.** New nodes appear as "pending" at
   `http://<gateway-ip>/devices` until approved, so only known nodes get
   published and auto-discovered. Approved nodes can be given a friendly
-  name there.
+  name there, and each shows when it was last heard with the RSSI, SNR and
+  packet loss of its latest packet. Approve, Remove, Save and Clear are
+  form posts that the gateway accepts only from its own page, so a link or
+  another website opened on the LAN cannot trigger them.
 
 ## Serial logging
 
