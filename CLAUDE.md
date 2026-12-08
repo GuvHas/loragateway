@@ -310,6 +310,13 @@ to save one byte.
 - **Boot-time WiFi connect must finish inside the watchdog.** WiFiManager's
   default connect timeout falls back to 60 s; it is set to 15 s.
 
+## Logging
+
+Serial output goes through `LOGF(level, ...)` in `main.cpp`, filtered by
+`LOG_LEVEL` (`include/log_level.h`): 0 silent (Serial never started), 1
+errors, 2 status, 3 every forwarded packet (the default). Use `LOGF`, not
+`Serial` directly.
+
 ## When a node does not show up in Home Assistant
 
 Check in this order:

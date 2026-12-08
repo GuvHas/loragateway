@@ -6,6 +6,7 @@
 
 #include "radio_profile.h"
 #include "payload_parser.h"
+#include "log_level.h"
 
 using namespace gateway;
 
@@ -661,6 +662,19 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
     }
 }
 
+// Review O8: LOG_LEVEL 0 silent, 1 errors, 2 status, 3 every packet
+// (the default, what the gateway printed before).
+static void test_log_levels(void) {
+    TEST_ASSERT_EQUAL_INT(3, LOG_LEVEL);
+    TEST_ASSERT_FALSE(logLevelAllows(0, kLogError));
+    TEST_ASSERT_TRUE(logLevelAllows(1, kLogError));
+    TEST_ASSERT_FALSE(logLevelAllows(1, kLogInfo));
+    TEST_ASSERT_TRUE(logLevelAllows(2, kLogInfo));
+    TEST_ASSERT_FALSE(logLevelAllows(2, kLogDebug));
+    TEST_ASSERT_TRUE(logLevelAllows(3, kLogDebug));
+}
+
+
 // Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
 // watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
 // now retried from loop() every kRadioInitRetryMs.
@@ -1271,6 +1285,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_log_levels);
     RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();

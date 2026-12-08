@@ -17,6 +17,13 @@
 #include "hal_esp32.h"
 #include "orchestrator.h"
 #include "payload_parser.h"
+#include "log_level.h"
+
+// Serial output filtered by LOG_LEVEL (include/log_level.h).
+#define LOGF(level, ...)                                                   \
+  do {                                                                     \
+    if (gateway::logLevelAllows(LOG_LEVEL, (level))) Serial.printf(__VA_ARGS__); \
+  } while (0)
 #include "radio_profile.h"
 
 // ==========================================
@@ -204,7 +211,7 @@ WiFiManagerParameter custom_mqtt_pass("pass", "MQTT Password", "", FIELD_LEN);
 WiFiManagerParameter custom_mqtt_topic("topic", "MQTT Base Topic", "lora/incoming", FIELD_LEN);
 
 void saveConfigCallback () {
-  Serial.println("Settings changed via Web Portal!");
+  LOGF(gateway::kLogInfo, "Settings changed via Web Portal!\n");
   shouldSaveConfig = true;
 }
 
@@ -416,10 +423,7 @@ void wakeDisplay(unsigned long duration_ms) {
 // this is the orchestrator's PacketLogCallback, fired for every packet
 // that's successfully parsed and routed to an approved node.
 void logForwardedPacket(const std::string& topic, const std::string& payload) {
-  Serial.print("RX ");
-  Serial.print(topic.c_str());
-  Serial.print(": ");
-  Serial.println(payload.c_str());
+  LOGF(gateway::kLogDebug, "RX %s: %s\n", topic.c_str(), payload.c_str());
 }
 
 // ==========================================
@@ -500,7 +504,7 @@ void serviceRadio() {
   lastAttemptMs = now;
 
   if (!LoRa.begin(kRadioProfile.frequencyHz)) {
-    Serial.println("LoRa init failed; retrying in 30 s");
+    LOGF(gateway::kLogError, "LoRa init failed; retrying in 30 s\n");
     wakeDisplay(SCREEN_TIMEOUT_MS);
     display.clear();
     display.drawString(0, 0, "LoRa Hardware Fail!");
@@ -534,7 +538,9 @@ void serviceRadio() {
 //                 SETUP
 // ==========================================
 void setup() {
+#if LOG_LEVEL > 0
   Serial.begin(115200);
+#endif
 
   setupWatchdog();
 
@@ -610,9 +616,9 @@ void setup() {
 
   esp_task_wdt_reset(); // autoConnect can take up to WIFI_CONNECT_TIMEOUT_S
   if(wm.autoConnect("LoRaGateway-Setup")) {
-      Serial.println("WiFi Connected!");
+      LOGF(gateway::kLogInfo, "WiFi Connected!\n");
   } else {
-      Serial.println("WiFi Portal Active");
+      LOGF(gateway::kLogInfo, "WiFi Portal Active\n");
   }
   esp_task_wdt_reset();
 
@@ -655,7 +661,7 @@ void setup() {
     display.clear();
     display.drawString(0, 0, "OTA Failed!");
     display.display();
-    Serial.printf("OTA Error[%u]\n", error);
+    LOGF(gateway::kLogError, "OTA Error[%u]\n", error);
   });
   // ArduinoOTA.begin() is in ensureNetworkServices(), once WiFi is up.
 
@@ -768,7 +774,7 @@ void loop() {
     display.drawString(0, 0, "Restart requested");
     display.drawString(0, 15, orchestrator.restartReason().c_str());
     display.display();
-    Serial.printf("Restarting (%s)...\n", orchestrator.restartReason().c_str());
+    LOGF(gateway::kLogError, "Restarting (%s)...\n", orchestrator.restartReason().c_str());
     delay(500); // let the OLED/Serial message actually be seen before rebooting
     ESP.restart();
   }
