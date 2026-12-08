@@ -268,6 +268,10 @@ struct GatewayStats {
     // interrupt fired (Esp32LoRaReceiver::droppedByIsr()), separate from
     // packetsDropped (MQTT queue evictions).
     unsigned long rxRingDrops = 0;
+    // Packets the radio received with a bad payload CRC (interference,
+    // collisions, a node at the edge of range), counted by the receive task
+    // from RegIrqFlags (Esp32LoRaReceiver::crcErrors()).
+    unsigned long rxCrcErrors = 0;
     // esp_reset_reason_t of the current boot (e.g. 1 power-on, 6 task
     // watchdog, 9 brownout).
     int resetReason = 0;

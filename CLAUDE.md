@@ -173,7 +173,7 @@ gateway and every node in one session.
 | `<base>` | no | Raw bytes of a JSON packet that failed to parse, or lowercase hex of a bad binary frame |
 | `<base>/<node id, lowercased>/availability` | yes | `online` or `offline` for that node, from LoRa receive times (see below) |
 | `<base>/gateway/status` | yes | `online` (published after node availability on each connect) or `offline` (last will). Availability topic for every entity; node entities also need their node's topic (`avty_mode: all`). |
-| `<base>/gateway/state` | yes | Gateway diagnostics JSON, every 60 s and at most 5 s after a received packet (`statusPublishDue()`, at most one per 5 s), including `rx_ring_drops` (packets lost because the receive ring was full, separate from `packets_dropped`, the MQTT queue evictions), `reset_reason` (`esp_reset_reason()`, with its name in `reset_cause`), `min_free_heap` and `uptime_s` (64-bit timer, no 49.7-day wrap) |
+| `<base>/gateway/state` | yes | Gateway diagnostics JSON, every 60 s and at most 5 s after a received packet (`statusPublishDue()`, at most one per 5 s), including `rx_ring_drops` (packets lost because the receive ring was full, separate from `packets_dropped`, the MQTT queue evictions), `rx_crc_errors` (packets the radio received with a bad CRC), `reset_reason` (`esp_reset_reason()`, with its name in `reset_cause`), `min_free_heap` and `uptime_s` (64-bit timer, no 49.7-day wrap) |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
 | `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (15) entities per node |
@@ -289,10 +289,14 @@ to save one byte.
   the offline queue holds at most 32 messages, dropping the oldest. 32 is
   enough for two nodes first seen during a broker outage (16 messages each:
   15 discovery configs and the reading). Adding node entities shrinks that.
-- **LoRa receive runs in the DIO0 interrupt.** That code must be `IRAM_ATTR`,
-  must not allocate and must not log. `LoRa.onReceive()` takes a plain function
-  pointer, hence the static trampoline. PubSubClient's callback is a
-  `std::function` on ESP32 and needs none.
+- **No SPI in the DIO0 interrupt** (review A4). The LoRa library's own
+  `onReceive()` reads the FIFO inside the ISR, and SPI transactions on
+  arduino-esp32 take a FreeRTOS mutex, which is not ISR-safe. The
+  `IRAM_ATTR` ISR only notifies the `lora_rx` task (priority 5, pinned to
+  loop()'s core), which reads RegIrqFlags (counting CRC errors as
+  `rx_crc_errors`), calls `LoRa.parsePacket()`, copies the packet into the
+  ring and calls `LoRa.receive()` to return to continuous receive. Do not
+  go back to `LoRa.onReceive()`. The ISR must not allocate, log or touch SPI.
 - **The restart handler clears the retained command first,** and restarts
   only if that write succeeded. A retained `PRESS` would otherwise restart
   the gateway on every reconnect.

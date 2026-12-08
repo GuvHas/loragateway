@@ -908,6 +908,9 @@ std::vector<MqttMessage> buildGatewayDiscoveryMessages(const GatewayIdentity& ga
     messages.push_back(buildGwSensor("reset_cause", "Last Reset Reason", "{{ value_json.reset_cause }}", "", ""));
     messages.push_back(buildGwSensor("min_heap", "Min Free Memory", "{{ value_json.min_free_heap }}", "B", "",
                                      kMeasurement));
+    // Review A4: counted by the receive task from the radio's IRQ flags.
+    messages.push_back(buildGwSensor("rx_crc_errors", "Radio CRC Errors", "{{ value_json.rx_crc_errors }}", "pkts",
+                                     "", kTotal));
     return messages;
 }
 
@@ -986,6 +989,7 @@ MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const Gate
     doc["wifi_disc_reason"] = stats.wifiDisconnectReason;
     doc["radio_ok"] = stats.radioReady;
     doc["rx_ring_drops"] = stats.rxRingDrops;
+    doc["rx_crc_errors"] = stats.rxCrcErrors;
     doc["reset_reason"] = stats.resetReason;
     doc["reset_cause"] = resetReasonName(stats.resetReason);
     doc["min_free_heap"] = stats.minFreeHeapBytes;

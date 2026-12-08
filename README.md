@@ -161,6 +161,8 @@ The gateway also publishes its own diagnostic device, covering:
   filled up while still offline
 - Uptime
 - Radio RX Buffer Drops — packets lost because the receive buffer was full
+- Radio CRC Errors — packets the radio heard but could not decode intact
+  (interference, collisions, or a node at the edge of range)
 - WiFi Reconnects — how many times WiFi has been recovered since boot
 - WiFi Disconnect Reason — the ESP-IDF reason code of the last disconnect
 - Last Reset Reason — why the gateway last restarted (`power_on`,

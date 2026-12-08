@@ -451,6 +451,7 @@ void publishGatewayStatus() {
   stats.wifiReconnects = orchestrator.wifiReconnectAttempts();
   stats.wifiDisconnectReason = lastWifiDisconnectReason.load(std::memory_order_relaxed);
   stats.rxRingDrops = loRaReceiver.droppedByIsr();
+  stats.rxCrcErrors = loRaReceiver.crcErrors();
   stats.resetReason = static_cast<int>(esp_reset_reason());
   stats.radioReady = radioReady;
 
@@ -530,7 +531,7 @@ void serviceRadio() {
   // arriving while loop() is stuck in blocking MQTT/network I/O still gets
   // captured instead of missed. See Esp32LoRaReceiver::begin() and its
   // class comment in hal_esp32.h.
-  loRaReceiver.begin();
+  loRaReceiver.begin(SS_PIN, DI0_PIN);
   radioReady = true;
 }
 
