@@ -193,7 +193,10 @@ drops.
 - **Device management.** New nodes appear as "pending" at
   `http://<gateway-ip>/devices` until approved, so only known nodes get
   published and auto-discovered. Approved nodes can be given a friendly
-  name there.
+  name there, and each shows when it was last heard with the RSSI, SNR and
+  packet loss of its latest packet. Approve, Remove, Save and Clear are
+  form posts that the gateway accepts only from its own page, so a link or
+  another website opened on the LAN cannot trigger them.
 
 ## Architecture
 

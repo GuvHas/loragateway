@@ -661,6 +661,21 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
     }
 }
 
+// Review O7: approve, remove, rename and clear are POST only now, and a
+// browser POST must come from the gateway's own page. Origin is what
+// browsers send on a cross-site form POST; a request without it (curl,
+// older browsers) is allowed, since POST already stops <img>/link GETs.
+static void test_same_origin_post_check(void) {
+    TEST_ASSERT_TRUE(isSameOriginRequest("", "192.168.2.96"));
+    TEST_ASSERT_TRUE(isSameOriginRequest("http://192.168.2.96", "192.168.2.96"));
+    TEST_ASSERT_TRUE(isSameOriginRequest("http://loragateway.local", "LoRaGateway.local"));
+    TEST_ASSERT_FALSE(isSameOriginRequest("http://evil.example", "192.168.2.96"));
+    TEST_ASSERT_FALSE(isSameOriginRequest("http://192.168.2.96.evil.example", "192.168.2.96"));
+    TEST_ASSERT_FALSE(isSameOriginRequest("null", "192.168.2.96"));
+    TEST_ASSERT_FALSE(isSameOriginRequest("http://192.168.2.96", ""));
+}
+
+
 // Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
 // watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
 // now retried from loop() every kRadioInitRetryMs.
@@ -1271,6 +1286,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_same_origin_post_check);
     RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();

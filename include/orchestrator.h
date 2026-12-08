@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -146,6 +147,19 @@ public:
     const AllowList& allowList() const { return allowList_; }
     std::vector<std::string> pendingNodeIds() const;
 
+    // For the /devices page (review O7): when an approved node was last
+    // heard and that packet's link quality. Empty until the node's first
+    // fresh packet since the gateway started (or since it was re-approved).
+    // The id matches case-insensitively.
+    struct NodeLinkSummary {
+        unsigned long msSinceLastRx = 0;
+        int rssi = 0;
+        float snr = 0.0f;
+        std::optional<float> lossPct;
+        bool online = false;
+    };
+    std::optional<NodeLinkSummary> nodeLinkSummary(const std::string& id) const;
+
     unsigned long packetsReceived() const { return packetsReceived_; }
     size_t queuedMessageCount() const { return outboundQueue_.size(); }
     const std::deque<QueuedMessage>& pendingQueue() const { return outboundQueue_; }
@@ -274,6 +288,10 @@ private:
         bool hasSeq = false;
         unsigned long intervalMs = 0;  // 0 = not known yet
         bool lowBattery = false;
+        // Link quality of the last fresh packet, for nodeLinkSummary().
+        bool heard = false;
+        int lastRssi = 0;
+        float lastSnr = 0.0f;
         Availability state = Availability::Unknown;
         // Not yet delivered to MQTT. Availability is state, not an event, so
         // it is not put in the store-and-forward queue (where it would take

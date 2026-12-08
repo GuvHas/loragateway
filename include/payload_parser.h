@@ -136,6 +136,14 @@ std::string htmlEscape(const std::string& raw);
 // let /approve or /remove act on the wrong id.
 std::string urlEncodeComponent(const std::string& raw);
 
+// Whether a state-changing /devices request may proceed: true when the
+// browser sent no Origin header (curl, older browsers; these actions are
+// POST only, so plain links and <img> tags cannot trigger them anyway), or
+// when Origin is this gateway's own http(s)://<Host>, compared
+// case-insensitively. A cross-site form POST carries the other site's
+// Origin (or "null") and is refused.
+bool isSameOriginRequest(const std::string& origin, const std::string& host);
+
 // Restricts a string to the character set Home Assistant's MQTT discovery
 // topic requires for its node_id/object_id segments: [a-z0-9_-] (lowercased
 // first). This is *stricter* than sanitizeMqttTopicSegment(), which only

@@ -240,6 +240,21 @@ String formatUptime(unsigned long totalSeconds) {
 // ==========================================
 //         DEVICE MANAGEMENT WEB PAGE
 // ==========================================
+// "Last heard 3m 12s ago · RSSI -97 dBm · SNR 4.5 dB · loss 1.0 %" for an
+// approved node, or "Not heard since the gateway started".
+String nodeStatsHtml(const std::string& id) {
+  auto s = orchestrator.nodeLinkSummary(id);
+  if (!s) return "<span class='stats'>Not heard since the gateway started</span>";
+  String out = String("<span class='stats") + (s->online ? "" : " off") + "'>";
+  out += "Last heard " + formatUptime(s->msSinceLastRx / 1000) + " ago";
+  if (!s->online) out += " (offline)";
+  out += " &middot; RSSI " + String(s->rssi) + " dBm";
+  out += " &middot; SNR " + String(s->snr, 1) + " dB";
+  if (s->lossPct) out += " &middot; loss " + String(*s->lossPct, 1) + " %";
+  out += "</span>";
+  return out;
+}
+
 void handleDevicesPage() {
   String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>";
   html += "<title>Device Management</title>";
@@ -255,6 +270,8 @@ void handleDevicesPage() {
   html += ".dev input[type=text]{padding:7px;border-radius:4px;border:1px solid #444;background:#0f1a30;color:#e0e0e0;}";
   html += ".save{background:#2980b9;}.id{color:#888;font-size:0.85em;margin-left:6px;}";
   html += "a.back{color:#0fbcf9;display:inline-block;margin-top:15px;}";
+  html += ".stats{color:#aaa;font-size:0.85em;display:block;margin-top:3px;font-weight:normal;}";
+  html += ".off{color:#e67e22;}";
   html += "</style></head><body>";
   html += "<h1>Device Management</h1>";
 
@@ -269,15 +286,14 @@ void handleDevicesPage() {
   html += "<div class='dev'><span class='name'>Packets Dropped</span><span>" +
           String(orchestrator.droppedMessageCount()) + "</span></div>";
   html += "<div class='dev'><span class='name'>Discovered Nodes</span>";
-  html += "<a class='btn clear' href='/clear-discovered'>Clear Discovered Nodes</a></div>";
+  html += "<form method='post' action='/clear-discovered'><button class='btn clear' type='submit'>Clear Discovered Nodes</button></form></div>";
 
   // --- Pending (unapproved) nodes ---
-  // Node ids come from unauthenticated LoRa packets. Display text is
-  // HTML-escaped (gateway::htmlEscape); href query values additionally need
-  // URL-encoding first (gateway::urlEncodeComponent) since a raw '&' would
-  // survive HTML-escaping (-> "&amp;") only for the browser to decode it
-  // straight back to '&' and split the query string, misrouting the
-  // approve/remove action to the wrong id. See test_parser for both.
+  // Node ids come from unauthenticated LoRa packets. Display text and form
+  // field values are HTML-escaped (gateway::htmlEscape); the browser encodes
+  // field values for the request itself. Approve, remove, rename and clear
+  // are POST forms (review O7): as GET links, any page opened on the LAN
+  // could trigger them with a link or an <img>.
   html += "<h2>Pending Devices</h2>";
   auto pendingIds = orchestrator.pendingNodeIds();
   if (pendingIds.empty()) {
@@ -285,9 +301,9 @@ void handleDevicesPage() {
   } else {
     for (const auto& id : pendingIds) {
       String name = String(gateway::htmlEscape(id).c_str());
-      String href = String(gateway::htmlEscape(gateway::urlEncodeComponent(id)).c_str());
       html += "<div class='dev'><span class='name'>" + name + "</span>";
-      html += "<a class='btn approve' href='/approve?id=" + href + "'>Approve</a></div>";
+      html += "<form method='post' action='/approve'><input type='hidden' name='id' value='" + name + "'>";
+      html += "<button class='btn approve' type='submit'>Approve</button></form></div>";
     }
   }
 
@@ -302,7 +318,6 @@ void handleDevicesPage() {
     // it for the request.
     for (const auto& entry : orchestrator.allowList().entries()) {
       String id = String(gateway::htmlEscape(entry).c_str());
-      String href = String(gateway::htmlEscape(gateway::urlEncodeComponent(entry)).c_str());
       std::string friendly = orchestrator.nodeName(entry);
       html += "<div class='dev'><span class='name'>";
       if (friendly.empty()) {
@@ -311,12 +326,13 @@ void handleDevicesPage() {
         html += String(gateway::htmlEscape(friendly).c_str());
         html += "<span class='id'>" + id + "</span>";
       }
+      html += nodeStatsHtml(entry);
       html += "</span><form method='post' action='/rename'>";
       html += "<input type='hidden' name='id' value='" + id + "'>";
       html += "<input type='text' name='name' maxlength='" + String(static_cast<unsigned>(gateway::kMaxNodeNameLength)) +
               "' placeholder='Name in Home Assistant' value='" + String(gateway::htmlEscape(friendly).c_str()) + "'>";
       html += "<button class='btn save' type='submit'>Save</button>";
-      html += "<a class='btn remove' href='/remove?id=" + href + "'>Remove</a></form></div>";
+      html += "<button class='btn remove' type='submit' formaction='/remove'>Remove</button></form></div>";
     }
   }
 
@@ -325,29 +341,44 @@ void handleDevicesPage() {
   wm.server->send(200, "text/html", html);
 }
 
+// Refuses a cross-site browser POST (see gateway::isSameOriginRequest()).
+// Returns true when the caller may go on.
+bool acceptDevicesPost() {
+  std::string origin = wm.server->header("Origin").c_str();
+  std::string host = wm.server->header("Host").c_str();
+  if (gateway::isSameOriginRequest(origin, host)) return true;
+  wm.server->send(403, "text/plain", "Forbidden");
+  return false;
+}
+
+void redirectToDevices() {
+  wm.server->sendHeader("Location", "/devices", true);
+  wm.server->send(303, "text/plain", "Redirecting...");
+}
+
 void handleApprove() {
+  if (!acceptDevicesPost()) return;
   if (wm.server->hasArg("id")) {
     orchestrator.approveNode(wm.server->arg("id").c_str());
   }
-  wm.server->sendHeader("Location", "/devices", true);
-  wm.server->send(302, "text/plain", "Redirecting...");
+  redirectToDevices();
 }
 
 void handleRemove() {
+  if (!acceptDevicesPost()) return;
   if (wm.server->hasArg("id")) {
     orchestrator.removeNode(wm.server->arg("id").c_str());
   }
-  wm.server->sendHeader("Location", "/devices", true);
-  wm.server->send(302, "text/plain", "Redirecting...");
+  redirectToDevices();
 }
 
 // Sets or clears an approved node's friendly name from the /devices form.
 void handleRename() {
+  if (!acceptDevicesPost()) return;
   if (wm.server->hasArg("id") && wm.server->hasArg("name")) {
     orchestrator.setNodeName(wm.server->arg("id").c_str(), wm.server->arg("name").c_str());
   }
-  wm.server->sendHeader("Location", "/devices", true);
-  wm.server->send(302, "text/plain", "Redirecting...");
+  redirectToDevices();
 }
 
 // Forces every node to re-run Home Assistant auto-discovery on its next
@@ -355,20 +386,25 @@ void handleRename() {
 // the allowlist -- approved nodes stay approved, this only clears the
 // "already discovered" bookkeeping.
 void handleClearDiscovered() {
+  if (!acceptDevicesPost()) return;
   orchestrator.clearDiscoveredNodes();
-  wm.server->sendHeader("Location", "/devices", true);
-  wm.server->send(302, "text/plain", "Redirecting...");
+  redirectToDevices();
 }
 
 // WiFiManager creates a new web server each time a portal starts, so the
 // device management routes must be registered again every time.
 void registerWebRoutes() {
   if (!wm.server) return;
+  // Origin and Host are read by acceptDevicesPost(); WebServer keeps only
+  // the headers it is asked to collect.
+  static const char* kHeaders[] = {"Origin", "Host"};
+  wm.server->collectHeaders(kHeaders, 2);
   wm.server->on("/devices", handleDevicesPage);
-  wm.server->on("/approve", handleApprove);
-  wm.server->on("/remove",  handleRemove);
-  wm.server->on("/rename",  handleRename);
-  wm.server->on("/clear-discovered", handleClearDiscovered);
+  // State-changing actions are POST only (review O7); a GET gets a 404.
+  wm.server->on("/approve", HTTP_POST, handleApprove);
+  wm.server->on("/remove",  HTTP_POST, handleRemove);
+  wm.server->on("/rename",  HTTP_POST, handleRename);
+  wm.server->on("/clear-discovered", HTTP_POST, handleClearDiscovered);
 }
 
 // Brings up what needs a network once WiFi is connected: the settings and

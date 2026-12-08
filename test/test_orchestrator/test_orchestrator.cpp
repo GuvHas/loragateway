@@ -3025,8 +3025,36 @@ static void test_home_assistant_offline_is_ignored(void) {
     TEST_ASSERT_EQUAL_UINT32(1, mqtt.published.size()); // state only
 }
 
+// Review O7: the /devices page shows when each approved node was last heard
+// and how good that packet's link was.
+static void test_node_link_summary_for_devices_page(void) {
+    AvailRig rig;
+    TEST_ASSERT_FALSE(rig.orchestrator.nodeLinkSummary("kitchen").has_value());  // not heard yet
+
+    rig.clock.set(1000);
+    rig.loRa.push(kitchenPacket(10), -97, 4.5f);
+    rig.orchestrator.tick();
+    rig.clock.set(5 * kMin);
+    rig.loRa.push(kitchenPacket(12), -101, -2.25f);  // seq 11 lost
+    rig.orchestrator.tick();
+
+    rig.clock.set(5 * kMin + 42000);
+    auto s = rig.orchestrator.nodeLinkSummary("KITCHEN");  // ids match case-insensitively
+    TEST_ASSERT_TRUE(s.has_value());
+    TEST_ASSERT_EQUAL_UINT32(42000, s->msSinceLastRx);
+    TEST_ASSERT_EQUAL_INT(-101, s->rssi);
+    TEST_ASSERT_EQUAL_FLOAT(-2.25f, s->snr);
+    TEST_ASSERT_TRUE(s->lossPct.has_value());
+    TEST_ASSERT_EQUAL_FLOAT(33.3f, *s->lossPct);
+    TEST_ASSERT_TRUE(s->online);
+
+    rig.orchestrator.removeNode("kitchen");
+    TEST_ASSERT_FALSE(rig.orchestrator.nodeLinkSummary("kitchen").has_value());
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
+    RUN_TEST(test_node_link_summary_for_devices_page);
 
     RUN_TEST(test_happy_path_publishes_discovery_and_state);
     RUN_TEST(test_state_message_is_retained_to_avoid_ha_discovery_race);

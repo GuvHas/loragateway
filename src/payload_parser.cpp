@@ -546,6 +546,18 @@ std::string nodeAvailabilityTopic(const std::string& baseTopic, const std::strin
     return baseTopic + "/" + toLower(nodeId) + "/availability";
 }
 
+bool isSameOriginRequest(const std::string& origin, const std::string& host) {
+    if (origin.empty()) return true;
+    if (host.empty()) return false;
+    auto lower = [](std::string v) {
+        for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    };
+    const std::string o = lower(origin);
+    const std::string h = lower(host);
+    return o == "http://" + h || o == "https://" + h;
+}
+
 unsigned long nodeOfflineAfterMs(unsigned long intervalMs, bool lowBattery) {
     const unsigned long kMinute = 60UL * 1000UL;
     const unsigned long criticalAllowance = 2 * kNodeCriticalSleepMs + 5 * kMinute;
