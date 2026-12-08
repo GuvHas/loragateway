@@ -536,8 +536,9 @@ static void test_build_gateway_discovery_messages_covers_diagnostics(void) {
     GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
     std::vector<MqttMessage> messages = buildGatewayDiscoveryMessages(gateway);
 
-    // wifi, heap, packets_rx, queue_depth, packets_dropped, uptime.
-    TEST_ASSERT_EQUAL_UINT32(6, messages.size());
+    // wifi, heap, packets_rx, queue_depth, packets_dropped, uptime,
+    // rx_ring_drops.
+    TEST_ASSERT_EQUAL_UINT32(7, messages.size());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_wifi/config", messages[0].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_queue/config", messages[3].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_dropped/config", messages[4].topic.c_str());
@@ -554,6 +555,15 @@ static void test_build_gateway_discovery_messages_covers_diagnostics(void) {
     // knowable at test-write time; just confirm the field is populated.
     TEST_ASSERT_TRUE(doc["dev"]["sw"].is<const char*>());
     TEST_ASSERT_TRUE(strlen(doc["dev"]["sw"].as<const char*>()) > 0);
+
+    // Packets lost because the gateway's own receive ring was full, kept
+    // apart from MQTT queue evictions ("Packets Dropped"), so a seq gap is
+    // not mistaken for poor radio coverage.
+    TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_rx_ring_drops/config", messages[6].topic.c_str());
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, messages[6].payload));
+    TEST_ASSERT_EQUAL_STRING("{{ value_json.rx_ring_drops }}", doc["val_tpl"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("loragateway_rx_ring_drops", doc["uniq_id"].as<const char*>());
 }
 
 static void test_build_gateway_command_discovery_messages_covers_restart_button(void) {
@@ -624,6 +634,32 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
     }
 }
 
+// Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
+// watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
+// now retried from loop() every kRadioInitRetryMs.
+static void test_radio_init_due(void) {
+    const uint32_t r = kRadioInitRetryMs;
+    TEST_ASSERT_TRUE(radioInitDue(false, false, 0, 0));          // first attempt
+    TEST_ASSERT_FALSE(radioInitDue(true, false, 0, 0));          // already up
+    TEST_ASSERT_FALSE(radioInitDue(false, true, 1000, 1000 + r - 1));
+    TEST_ASSERT_TRUE(radioInitDue(false, true, 1000, 1000 + r));
+    // millis() wrap
+    TEST_ASSERT_TRUE(radioInitDue(false, true, 0xFFFFFFF0u, r));
+    TEST_ASSERT_FALSE(radioInitDue(false, true, 0xFFFFFFF0u, 5));
+}
+
+static void test_status_message_reports_radio_state(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    GatewayStats stats;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_FALSE(doc["radio_ok"].as<bool>());
+    stats.radioReady = true;
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_TRUE(doc["radio_ok"].as<bool>());
+}
+
 static void test_build_gateway_status_message(void) {
     GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
     GatewayStats stats;
@@ -637,6 +673,9 @@ static void test_build_gateway_status_message(void) {
     stats.packetsDropped = 2;
     stats.wifiReconnects = 5;
     stats.wifiDisconnectReason = 200;
+    stats.rxRingDrops = 4;
+    stats.resetReason = 6;
+    stats.uptimeSeconds = 5000000UL;  // past millis()' 49.7-day wrap
 
     MqttMessage msg = buildGatewayStatusMessage(gateway, stats);
     TEST_ASSERT_EQUAL_STRING("lora/incoming/gateway/state", msg.topic.c_str());
@@ -644,7 +683,7 @@ static void test_build_gateway_status_message(void) {
     StaticJsonDocument<1024> doc;
     DeserializationError err = deserializeJson(doc, msg.payload);
     TEST_ASSERT_FALSE(err);
-    TEST_ASSERT_EQUAL_UINT32(42, doc["uptime_s"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(5000000UL, doc["uptime_s"].as<uint32_t>());
     TEST_ASSERT_EQUAL_STRING("192.168.1.50", doc["ip"].as<const char*>());
     TEST_ASSERT_TRUE(doc["onlyknown"].as<bool>());
     TEST_ASSERT_EQUAL_UINT32(3, doc["queue_depth"].as<uint32_t>());
@@ -653,6 +692,9 @@ static void test_build_gateway_status_message(void) {
     // the ESP-IDF reason code of the last disconnect (200 = beacon timeout).
     TEST_ASSERT_EQUAL_UINT32(5, doc["wifi_reconnects"].as<uint32_t>());
     TEST_ASSERT_EQUAL_INT(200, doc["wifi_disc_reason"].as<int>());
+    TEST_ASSERT_EQUAL_UINT32(4, doc["rx_ring_drops"].as<uint32_t>());
+    // esp_reset_reason_t of this boot (6 = task watchdog).
+    TEST_ASSERT_EQUAL_INT(6, doc["reset_reason"].as<int>());
 }
 
 // ---------------------------------------------------------------------
@@ -1200,6 +1242,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_binary_v2_session_length_and_zero_rejected);
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
+    RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();
 }

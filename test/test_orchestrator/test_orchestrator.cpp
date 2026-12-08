@@ -906,14 +906,15 @@ static void test_sw_change_during_in_flight_discovery_is_applied_once_batch_comp
     clock.advance(gateway::GatewayOrchestrator::kDefaultMqttReconnectBackoffMs);
     orchestrator.tick();
 
-    // kD (v1) + kD (v2, republished the instant the v1 batch completed) + 2
-    // state messages.
+    // kD (v1) + 2 state messages + kD (v2, queued the instant the v1 batch
+    // completed, behind the state messages already waiting: nothing jumps
+    // the queue).
     TEST_ASSERT_EQUAL_UINT32(2 * kD + 2, mqtt.published.size());
     TEST_ASSERT_EQUAL_UINT32(0, orchestrator.queuedMessageCount());
     for (size_t i = 0; i < kD; ++i) {
         TEST_ASSERT_TRUE(mqtt.published[i].payload.find("\"v1\"") != std::string::npos);
     }
-    for (size_t i = kD; i < 2 * kD; ++i) {
+    for (size_t i = kD + 2; i < 2 * kD + 2; ++i) {
         TEST_ASSERT_TRUE(mqtt.published[i].payload.find("\"v2\"") != std::string::npos);
     }
 }
@@ -1045,10 +1046,10 @@ static void test_node_name_during_in_flight_discovery_is_applied_once_batch_comp
     mqtt.connectShouldSucceed = true;
     clock.advance(gateway::GatewayOrchestrator::kDefaultMqttReconnectBackoffMs);
     orchestrator.tick();
-    // The old batch completes before its queued state message goes out, so
-    // the renamed batch comes straight after it.
+    // The old batch completes before its queued state message goes out;
+    // the renamed batch queues behind that state message.
     TEST_ASSERT_EQUAL_UINT32(2 * kD + 1, mqtt.published.size());
-    for (size_t i = kD; i < 2 * kD; ++i) {
+    for (size_t i = kD + 1; i < 2 * kD + 1; ++i) {
         TEST_ASSERT_TRUE(mqtt.published[i].payload.find("\"Kitchen\"") != std::string::npos);
     }
 }
@@ -1772,6 +1773,248 @@ static void test_v2_first_session_after_gateway_restart_is_baseline(void) {
     TEST_ASSERT_EQUAL_UINT32(1, rig.state()["sess_chg"].as<uint32_t>());
 }
 
+// Audit 2026-12-07: an unapproved node's "sw" was written to flash on
+// every change, and the pending set had no bound. Pending versions now live
+// in RAM and are persisted on approval.
+static void test_pending_node_version_is_persisted_only_on_approval(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    loRa.push(R"({"id":"newnode","t":20.0,"h":40.0,"v":4.0,"boot":1,"seq":1,"sw":"aaa1111"})");
+    loRa.push(R"({"id":"newnode","t":20.0,"h":40.0,"v":4.0,"boot":1,"seq":1,"sw":"bbb2222"})");
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_INT(0, store.nodeVersionsSaveCount);
+
+    TEST_ASSERT_TRUE(orchestrator.approveNode("newnode"));
+    TEST_ASSERT_EQUAL_INT(1, store.nodeVersionsSaveCount);
+    TEST_ASSERT_TRUE(store.nodeVersionsCsv_.find("newnode=bbb2222") != std::string::npos);
+}
+
+static void test_pending_nodes_are_bounded(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    const size_t cap = gateway::GatewayOrchestrator::kMaxPendingNodes;
+    for (size_t i = 0; i <= cap; ++i) {
+        loRa.push(R"({"id":"n)" + std::to_string(i) + R"(","t":20.0,"h":40.0,"v":4.0,"boot":1,"seq":1})");
+        orchestrator.tick();
+    }
+    TEST_ASSERT_EQUAL_UINT32(cap, orchestrator.pendingNodeIds().size());
+
+    // A node already pending is still tracked (its version is cached).
+    loRa.push(R"({"id":"n0","t":20.0,"h":40.0,"v":4.0,"boot":1,"seq":2,"sw":"c0ffee1"})");
+    orchestrator.tick();
+    TEST_ASSERT_TRUE(orchestrator.approveNode("n0"));
+    TEST_ASSERT_TRUE(store.nodeVersionsCsv_.find("n0=c0ffee1") != std::string::npos);
+    TEST_ASSERT_EQUAL_UINT32(cap - 1, orchestrator.pendingNodeIds().size());
+}
+
+// The OLED is woken only the first time an unapproved node is heard.
+static void test_pending_node_shown_once(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+    loRa.push(R"({"id":"newnode","t":20.0,"h":40.0,"v":4.0,"boot":1,"seq":1})");
+    loRa.push(R"({"id":"newnode","t":20.0,"h":40.0,"v":4.0,"boot":2,"seq":2})");
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_INT(1, display.showCount);
+}
+
+// Versions persisted for nodes that were never approved (by firmware before
+// this change) are pruned once at begin().
+static void test_begin_prunes_versions_of_unapproved_nodes(void) {
+    FakeWifiRadio wifi;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    FakeStore store("kitchen", "kitchen=a1b2c3d,stray=0000000");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+    TEST_ASSERT_EQUAL_INT(1, store.nodeVersionsSaveCount);
+    TEST_ASSERT_EQUAL_STRING("kitchen=a1b2c3d", store.nodeVersionsCsv_.c_str());
+
+    gateway::GatewayOrchestrator again(wifi, loRa, mqtt, store, display, clock,
+                                       "LoRaGateway", "lora/incoming");
+    again.begin();
+    TEST_ASSERT_EQUAL_INT(1, store.nodeVersionsSaveCount);  // nothing left to prune
+}
+
+// Review on PR #41: the allowlist matches ids case-insensitively, so a node
+// heard as "Kitchen" may be approved as "kitchen". Approval must still
+// release its pending slot and persist its version, under the spelling the
+// packets use (that is what discovery and topics are keyed by).
+static void test_approval_with_other_case_persists_version_and_frees_slot(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("");
+    FakeDisplay display;
+    FakeClock clock;
+    {
+        gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                                   "LoRaGateway", "lora/incoming");
+        orchestrator.begin();
+        loRa.push(R"({"id":"Kitchen","t":20.0,"h":40.0,"v":4.0,"boot":1,"seq":1,"sw":"abc1234"})");
+        orchestrator.tick();
+        TEST_ASSERT_EQUAL_UINT32(1, orchestrator.pendingNodeIds().size());
+
+        TEST_ASSERT_TRUE(orchestrator.approveNode("kitchen"));
+        TEST_ASSERT_EQUAL_UINT32(0, orchestrator.pendingNodeIds().size());
+        TEST_ASSERT_TRUE(store.nodeVersionsCsv_.find("Kitchen=abc1234") != std::string::npos);
+    }
+
+    // Gateway restart: the version survives and is used by discovery, and
+    // topics and unique ids are unchanged (lowercased id, as before).
+    gateway::GatewayOrchestrator restarted(wifi, loRa, mqtt, store, display, clock,
+                                           "LoRaGateway", "lora/incoming");
+    restarted.begin();
+    TEST_ASSERT_TRUE(store.nodeVersionsCsv_.find("Kitchen=abc1234") != std::string::npos);
+    mqtt.published.clear();
+    loRa.push(R"({"id":"Kitchen","t":20.5,"h":41.0,"v":4.0,"boot":2,"seq":2})");
+    restarted.tick();
+    TEST_ASSERT_EQUAL_UINT32(kD + 1, mqtt.published.size());
+    TEST_ASSERT_TRUE(mqtt.published[0].payload.find("\"abc1234\"") != std::string::npos);
+    TEST_ASSERT_TRUE(mqtt.published[0].payload.find("lora_kitchen_") != std::string::npos);
+    TEST_ASSERT_EQUAL_STRING("lora/incoming/kitchen", mqtt.published.back().topic.c_str());
+    TEST_ASSERT_EQUAL_UINT32(0, restarted.pendingNodeIds().size());
+}
+
+// Audit 2026-12-07: after a battery swap whose boot==1 packet was missed,
+// the node's packets sit below the old watermark and are dropped. Removing
+// and re-approving the node must recover it, so removeNode() clears the
+// watermark -- case-insensitively, like the allowlist, because the map is
+// keyed by the packet's spelling of the id.
+static void test_remove_node_clears_dedup_watermark(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    loRa.push(R"({"id":"Kitchen","t":22.5,"h":45.0,"v":4.1,"boot":2000,"seq":2000,"lb":0,"err":"none"})");
+    orchestrator.tick();
+    const size_t beforeSwap = mqtt.published.size();
+    // Battery swap, first packet (boot 1) missed: boot 2 is below the
+    // watermark and is dropped as a duplicate.
+    const char* kAfterSwap = R"({"id":"Kitchen","t":21.0,"h":44.0,"v":4.1,"boot":2,"seq":2,"lb":0,"err":"none"})";
+    loRa.push(kAfterSwap);
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(beforeSwap, mqtt.published.size());
+
+    TEST_ASSERT_TRUE(orchestrator.removeNode("kitchen"));
+    TEST_ASSERT_TRUE(orchestrator.approveNode("kitchen"));
+    const size_t afterReapprove = mqtt.published.size();
+    loRa.push(kAfterSwap);
+    orchestrator.tick();
+    TEST_ASSERT_TRUE(mqtt.published.size() > afterReapprove);
+    TEST_ASSERT_TRUE(mqtt.published.back().payload.find("\"seq\":2,") != std::string::npos);
+}
+
+// Audit 2026-12-07: a reading whose publish failed sat in the queue while a
+// newer reading for the same node was published directly; the next flush
+// then sent the older one, and the broker retained seq 11 after seq 12. Home
+// Assistant showed the older reading as current while the node stayed
+// online. While anything is queued, new messages must queue behind it.
+static void test_retained_state_never_moves_backward_after_failed_publish(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    const char* kState = "lora/incoming/kitchen";
+    loRa.push(kKitchenSuccessPayload);  // seq 10: discovery + state
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(0, orchestrator.queuedMessageCount());
+
+    // Seq 11's direct publish fails, and so does its first retry.
+    mqtt.failNextPublishes[kState] = 2;
+    loRa.push(kKitchenSuccessPayloadSeq11);
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(1, orchestrator.queuedMessageCount());
+
+    loRa.push(R"({"id":"kitchen","t":22.7,"h":45.0,"v":4.1,"boot":12,"seq":12,"lb":0,"err":"none"})");
+    orchestrator.tick();  // flush retry of 11 fails, then 12 arrives
+    orchestrator.tick();  // drain
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(0, orchestrator.queuedMessageCount());
+
+    const std::string retained = mqtt.retained[kState];
+    TEST_ASSERT_TRUE_MESSAGE(retained.find("\"seq\":12") != std::string::npos, retained.c_str());
+}
+
+// Same queue-jump, on removal: the empty retained publish that clears a
+// removed node's reading must not overtake a reading still queued for it,
+// or the drain would put the reading back.
+static void test_remove_node_clear_is_not_undone_by_queued_reading(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    const char* kState = "lora/incoming/kitchen";
+    loRa.push(kKitchenSuccessPayload);
+    orchestrator.tick();
+    mqtt.failNextPublishes[kState] = 1;
+    loRa.push(kKitchenSuccessPayloadSeq11);
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(1, orchestrator.queuedMessageCount());
+
+    TEST_ASSERT_TRUE(orchestrator.removeNode("kitchen"));
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(0, orchestrator.queuedMessageCount());
+    TEST_ASSERT_EQUAL_UINT32(0, mqtt.retained.count(kState));
+}
+
 static const char* const kGatewayStatus = "lora/incoming/gateway/status";
 
 // The fake broker keeps retained state only for publishes it accepted, and a
@@ -2180,6 +2423,47 @@ static void test_restart_command_sets_restart_requested_flag(void) {
     mqtt.simulateIncomingMessage("lora/incoming/gateway/command/restart", "PRESS");
 
     TEST_ASSERT_TRUE(orchestrator.restartRequested());
+}
+
+// Audit 2026-12-07: if clearing the retained command fails, the broker may
+// redeliver PRESS on every subscribe, turning one write failure into a
+// reboot loop. Restart only after the clear was written.
+static void test_restart_command_waits_for_successful_clear(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    FakeStore store;
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+    orchestrator.tick();
+
+    const char* kCmd = "lora/incoming/gateway/command/restart";
+    mqtt.failNextPublishes[kCmd] = 1;
+    mqtt.simulateIncomingMessage(kCmd, "PRESS");
+    TEST_ASSERT_FALSE(orchestrator.restartRequested());
+
+    mqtt.simulateIncomingMessage(kCmd, "PRESS");  // operator retries
+    TEST_ASSERT_TRUE(orchestrator.restartRequested());
+}
+
+// Audit 2026-12-07: gateway discovery was marked sent even when a write
+// failed, leaving an entity missing for the session. publishAllRetained()
+// reports whether every message went out, stopping at the first failure.
+static void test_publish_all_retained_reports_failure(void) {
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    std::vector<gateway::MqttMessage> msgs{{"a", "1"}, {"b", "2"}, {"c", "3"}};
+    mqtt.failNextPublishes["b"] = 1;
+    TEST_ASSERT_FALSE(gateway::publishAllRetained(mqtt, msgs));
+    TEST_ASSERT_EQUAL_UINT32(1, mqtt.publishLog.size());  // stopped at "b"
+
+    TEST_ASSERT_TRUE(gateway::publishAllRetained(mqtt, msgs));
+    TEST_ASSERT_EQUAL_UINT32(4, mqtt.publishLog.size());
+    TEST_ASSERT_EQUAL_STRING("3", mqtt.retained["c"].c_str());
 }
 
 static void test_restart_command_ignores_unexpected_payload(void) {
@@ -2772,6 +3056,16 @@ int main(int argc, char** argv) {
     RUN_TEST(test_v2_same_session_orders_by_seq_with_wrap);
     RUN_TEST(test_v2_node_ignores_v1_packets_until_removed);
     RUN_TEST(test_v2_first_session_after_gateway_restart_is_baseline);
+    RUN_TEST(test_pending_node_version_is_persisted_only_on_approval);
+    RUN_TEST(test_pending_nodes_are_bounded);
+    RUN_TEST(test_pending_node_shown_once);
+    RUN_TEST(test_begin_prunes_versions_of_unapproved_nodes);
+    RUN_TEST(test_approval_with_other_case_persists_version_and_frees_slot);
+    RUN_TEST(test_remove_node_clears_dedup_watermark);
+    RUN_TEST(test_restart_command_waits_for_successful_clear);
+    RUN_TEST(test_publish_all_retained_reports_failure);
+    RUN_TEST(test_retained_state_never_moves_backward_after_failed_publish);
+    RUN_TEST(test_remove_node_clear_is_not_undone_by_queued_reading);
 
     return UNITY_END();
 }

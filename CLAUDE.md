@@ -151,7 +151,7 @@ gateway and every node in one session.
 | `<base>` | no | Raw bytes of a JSON packet that failed to parse, or lowercase hex of a bad binary frame |
 | `<base>/<node id, lowercased>/availability` | yes | `online` or `offline` for that node, from LoRa receive times (see below) |
 | `<base>/gateway/status` | yes | `online` (published after node availability on each connect) or `offline` (last will). Availability topic for every entity; node entities also need their node's topic (`avty_mode: all`). |
-| `<base>/gateway/state` | yes | Gateway diagnostics JSON |
+| `<base>/gateway/state` | yes | Gateway diagnostics JSON, including `rx_ring_drops` (packets lost because the receive ring was full, separate from `packets_dropped`, the MQTT queue evictions), `reset_reason` (`esp_reset_reason()`) and `uptime_s` (64-bit timer, no 49.7-day wrap) |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
 | `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (11) entities per node |
@@ -233,15 +233,28 @@ to save one byte.
   `(boot, seq)` watermark lives in RAM. A reflashed node restarts at 1, below
   the watermark, and was dropped until the gateway restarted. Do not widen the
   reset to any change in `boot`: that lets two old packets be replayed in
-  turn indefinitely.
-- **`sw` is captured before the pending check and before deduplication,** and
-  persisted under the `swver` Preferences key. A node sends it on only a few
-  packets, often before it is approved.
+  turn indefinitely. If a node's `boot == 1` packet is missed (battery swap,
+  brownout), its packets stay below the old watermark until `boot` passes it;
+  removing and re-approving the node on `/devices` clears the watermark
+  (case-insensitively). Automatic recovery needs a protocol change.
+- **`sw` is captured before deduplication, and for pending nodes too.** A
+  node sends it on only a few packets, often before it is approved. Approved
+  nodes' versions are persisted under the `swver` Preferences key; a pending
+  node's version stays in RAM (`pendingVersions_`) and is persisted by
+  `approveNode()`, so unapproved ids never cause a flash write. `begin()`
+  prunes stored versions of ids that are not approved.
+- **Pending nodes are bounded** at `kMaxPendingNodes` (32). Further unknown
+  ids are ignored until one is approved or the gateway restarts. The OLED
+  shows a pending node only the first time it is heard.
 - **Do not overwrite `pendingDiscoveryCount_` while a batch is queued.** A
   version change during a batch goes into `pendingRediscovery_` and is
   republished when the batch completes.
 - **Discovery bookkeeping is RAM only.** After a restart every node is
   rediscovered on its next packet.
+- **Nothing jumps the offline queue.** `enqueueOrPublish()` publishes
+  directly only while the queue is empty. A newer retained reading sent ahead
+  of an older queued one was overwritten when the queue drained, so the
+  broker kept the older reading (seq 12 then 11) while the node looked online.
 - **`tick()` must return in bounded time.** It drains at most 20 packets, and
   the offline queue holds at most 32 messages, dropping the oldest. 32 is
   enough for two nodes first seen during a broker outage (12 messages each).
@@ -249,8 +262,12 @@ to save one byte.
   must not allocate and must not log. `LoRa.onReceive()` takes a plain function
   pointer, hence the static trampoline. PubSubClient's callback is a
   `std::function` on ESP32 and needs none.
-- **The restart handler clears the retained command first.** A retained
-  `PRESS` would otherwise restart the gateway on every reconnect.
+- **The restart handler clears the retained command first,** and restarts
+  only if that write succeeded. A retained `PRESS` would otherwise restart
+  the gateway on every reconnect.
+- **Gateway discovery counts as sent only when every config was written**
+  (`publishAllRetained()`); otherwise `loop()` retries it on the next status
+  interval.
 - **Preferences key names are limited to 15 characters.** Keys in use:
   `allow` (allowlist), `swver` (node versions), `names` (node names), plus
   the settings `main.cpp` saves in the same `loraconf` namespace
@@ -274,6 +291,11 @@ to save one byte.
   WiFi recovery is paused; after it closes, recovery backs off from 10 s to
   60 s, makes every third attempt `IWifiRadio::hardReset()`, and requests a
   restart after 10 minutes offline.
+- **A radio fault must not stop the gateway.** `setup()` used to spin in
+  `while (1)` when `LoRa.begin()` failed, starving the watchdog into a boot
+  loop before WiFi, MQTT or OTA came up. `serviceRadio()` now retries every
+  `kRadioInitRetryMs` (30 s) from `loop()` and `radio_ok` in the status
+  shows the state.
 - **Boot-time WiFi connect must finish inside the watchdog.** WiFiManager's
   default connect timeout falls back to 60 s; it is set to 15 s.
 
@@ -295,6 +317,5 @@ Check in this order:
 
 - `removeNode()` does not clear the node's retained discovery configs, so the
   device stays in Home Assistant.
-- `removeNode()` does not clear the node's deduplication watermark.
 - Nothing is sent from the gateway to a node. `gatewayCommandTopic()` reserves
   the topic shape for it.
