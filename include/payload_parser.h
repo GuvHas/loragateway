@@ -226,6 +226,9 @@ struct GatewayIdentity {
 struct GatewayStats {
     unsigned long uptimeSeconds = 0;
     uint32_t freeHeapBytes = 0;
+    // Lowest free heap since boot (ESP.getMinFreeHeap()): a steadier leak
+    // signal than the current free heap.
+    uint32_t minFreeHeapBytes = 0;
     int32_t wifiRssi = 0;
     unsigned long packetsReceived = 0;
     std::string ipAddress;
@@ -252,6 +255,11 @@ struct GatewayStats {
     // watchdog, 9 brownout).
     int resetReason = 0;
 };
+
+// Name for an esp_reset_reason_t value ("power_on", "task_watchdog",
+// "brownout", ...), "unknown" for anything else. Published as
+// `reset_cause` next to the numeric `reset_reason`.
+const char* resetReasonName(int reason);
 
 // How often main.cpp retries a failed LoRa.begin() from loop(). Failing
 // once must not stop setup(): WiFi, MQTT and OTA stay up for diagnosis.
