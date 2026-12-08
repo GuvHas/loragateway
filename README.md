@@ -162,6 +162,8 @@ The gateway also publishes its own diagnostic device, covering:
   filled up while still offline
 - Uptime
 - Radio RX Buffer Drops — packets lost because the receive buffer was full
+- Radio CRC Errors — packets the radio heard but could not decode intact
+  (interference, collisions, or a node at the edge of range)
 - WiFi Reconnects — how many times WiFi has been recovered since boot
 - WiFi Disconnect Reason — the ESP-IDF reason code of the last disconnect
 - Last Reset Reason — why the gateway last restarted (`power_on`,
@@ -173,6 +175,10 @@ The gateway also publishes its own diagnostic device, covering:
 The counters are published with `state_class: total_increasing` and WiFi
 Signal and both memory sensors with `measurement`, so Home Assistant keeps
 long-term statistics for them.
+
+The gateway publishes these every 60 seconds, and also within 5 seconds of
+each received packet (at most once per 5 seconds), so the packet count in Home
+Assistant follows the radio.
 
 ## Resilience
 

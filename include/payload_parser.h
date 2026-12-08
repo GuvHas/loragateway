@@ -268,10 +268,19 @@ struct GatewayStats {
     // interrupt fired (Esp32LoRaReceiver::droppedByIsr()), separate from
     // packetsDropped (MQTT queue evictions).
     unsigned long rxRingDrops = 0;
+    // Packets the radio received with a bad payload CRC (interference,
+    // collisions, a node at the edge of range), counted by the receive task
+    // from RegIrqFlags (Esp32LoRaReceiver::crcErrors()).
+    unsigned long rxCrcErrors = 0;
     // esp_reset_reason_t of the current boot (e.g. 1 power-on, 6 task
     // watchdog, 9 brownout).
     int resetReason = 0;
 };
+
+// Size of each text field in the config portal and its Preferences copy
+// (MQTT server, user, password, base topic, device name), NUL included.
+// It was 40, which cut longer MQTT passwords and hostnames silently.
+constexpr size_t kConfigFieldLength = 64;
 
 // Name for an esp_reset_reason_t value ("power_on", "task_watchdog",
 // "brownout", ...), "unknown" for anything else. Published as
@@ -286,6 +295,16 @@ constexpr uint32_t kRadioInitRetryMs = 30000;
 // before the first try; `lastAttemptMs`/`nowMs` are millis() values, so the
 // unsigned subtraction survives the 49.7-day wrap.
 bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t nowMs);
+
+// The gateway status (<base>/gateway/state) goes out every
+// kStatusPublishIntervalMs, and also soon after a LoRa packet so HA's
+// "Packets Received" and friends follow the radio: when a packet arrived
+// since the last publish (`rxSincePublish`), it is due once
+// kStatusAfterRxMinGapMs have passed. A burst of packets therefore costs at
+// most one status per gap. millis() values; survives the 49.7-day wrap.
+constexpr uint32_t kStatusPublishIntervalMs = 60000;
+constexpr uint32_t kStatusAfterRxMinGapMs = 5000;
+bool statusPublishDue(uint32_t lastPublishMs, uint32_t nowMs, bool rxSincePublish);
 
 // The gateway's own firmware version, embedded as "sw" in its HA discovery
 // device block (see buildGatewayDiscoveryMessages() and

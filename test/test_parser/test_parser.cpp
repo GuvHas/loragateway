@@ -565,8 +565,8 @@ static void test_build_gateway_discovery_messages_covers_diagnostics(void) {
 
     // wifi, heap, packets_rx, queue_depth, packets_dropped, uptime,
     // rx_ring_drops, then (Q2) wifi_reconnects, wifi_disc_reason,
-    // reset_cause, min_heap.
-    TEST_ASSERT_EQUAL_UINT32(11, messages.size());
+    // reset_cause, min_heap, then (A4) rx_crc_errors.
+    TEST_ASSERT_EQUAL_UINT32(12, messages.size());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_wifi/config", messages[0].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_queue/config", messages[3].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_dropped/config", messages[4].topic.c_str());
@@ -662,9 +662,38 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
     }
 }
 
+// Review Q7: the portal's text fields (MQTT server, user, password, base
+// topic, device name) were 40 bytes, so a longer MQTT password or hostname
+// was cut without warning. The buffer holds 63 characters plus the NUL.
+static void test_config_field_length_holds_long_mqtt_credentials(void) {
+    TEST_ASSERT_EQUAL_UINT32(64, kConfigFieldLength);
+    const std::string password(63, 'p');
+    TEST_ASSERT_TRUE(password.size() + 1 <= kConfigFieldLength);
+}
+
+
 // Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
 // watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
 // now retried from loop() every kRadioInitRetryMs.
+static void test_status_publish_due(void) {
+    const uint32_t P = kStatusPublishIntervalMs;
+    const uint32_t G = kStatusAfterRxMinGapMs;
+    TEST_ASSERT_EQUAL_UINT32(60000, P);
+    TEST_ASSERT_EQUAL_UINT32(5000, G);
+    // No RX: only the regular interval.
+    TEST_ASSERT_FALSE(statusPublishDue(1000, 1000 + P - 1, false));
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + P, false));
+    // RX soon after the last publish waits for the minimum gap...
+    TEST_ASSERT_FALSE(statusPublishDue(1000, 1000 + G - 1, true));
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + G, true));
+    // ...and goes out at once when the last publish is older than that.
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + 30000, true));
+    // millis() wrap
+    TEST_ASSERT_TRUE(statusPublishDue(0xFFFFFFF0u, G, true));
+    TEST_ASSERT_FALSE(statusPublishDue(0xFFFFFFF0u, 5, true));
+    TEST_ASSERT_FALSE(statusPublishDue(0xFFFFFFF0u, G, false));
+}
+
 static void test_radio_init_due(void) {
     const uint32_t r = kRadioInitRetryMs;
     TEST_ASSERT_TRUE(radioInitDue(false, false, 0, 0));          // first attempt
@@ -1085,6 +1114,29 @@ static void test_boot_entity_is_named_wake_count(void) {
     TEST_ASSERT_EQUAL_STRING("Wake Count", doc["name"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("wakes", doc["unit_of_meas"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("lora_kitchen_boot", doc["uniq_id"].as<const char*>());
+}
+
+
+// Review A4: the receive task reads RegIrqFlags itself, so packets that
+// failed the radio's CRC check (interference, collisions, a node at the
+// edge of range) are counted instead of vanishing.
+static void test_gateway_publishes_radio_crc_errors(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    GatewayStats stats;
+    stats.rxCrcErrors = 12;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_EQUAL_UINT32(12, doc["rx_crc_errors"].as<uint32_t>());
+
+    std::vector<MqttMessage> messages = buildGatewayDiscoveryMessages(gateway);
+    const MqttMessage* crc = findDiscovery(messages, "rx_crc_errors");
+    TEST_ASSERT_NOT_NULL(crc);
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, crc->payload));
+    TEST_ASSERT_EQUAL_STRING("Radio CRC Errors", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("{{ value_json.rx_crc_errors }}", doc["val_tpl"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("total_increasing", doc["stat_cla"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("loragateway_rx_crc_errors", doc["uniq_id"].as<const char*>());
 }
 
 
@@ -1556,11 +1608,14 @@ int main(int argc, char** argv) {
     RUN_TEST(test_radio_init_due);
     RUN_TEST(test_lipo_battery_percent);
     RUN_TEST(test_state_and_discovery_carry_battery_percent);
+    RUN_TEST(test_gateway_publishes_radio_crc_errors);
     RUN_TEST(test_binary_extension_block_decodes);
     RUN_TEST(test_binary_extension_unknown_types_are_skipped);
     RUN_TEST(test_binary_extension_malformed_is_rejected);
     RUN_TEST(test_state_message_node_health);
     RUN_TEST(test_discovery_has_node_health_entities);
+    RUN_TEST(test_config_field_length_holds_long_mqtt_credentials);
+    RUN_TEST(test_status_publish_due);
     RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();

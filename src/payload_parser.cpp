@@ -939,6 +939,9 @@ std::vector<MqttMessage> buildGatewayDiscoveryMessages(const GatewayIdentity& ga
     messages.push_back(buildGwSensor("reset_cause", "Last Reset Reason", "{{ value_json.reset_cause }}", "", ""));
     messages.push_back(buildGwSensor("min_heap", "Min Free Memory", "{{ value_json.min_free_heap }}", "B", "",
                                      kMeasurement));
+    // Review A4: counted by the receive task from the radio's IRQ flags.
+    messages.push_back(buildGwSensor("rx_crc_errors", "Radio CRC Errors", "{{ value_json.rx_crc_errors }}", "pkts",
+                                     "", kTotal));
     return messages;
 }
 
@@ -997,6 +1000,12 @@ bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t n
     return static_cast<uint32_t>(nowMs - lastAttemptMs) >= kRadioInitRetryMs;
 }
 
+bool statusPublishDue(uint32_t lastPublishMs, uint32_t nowMs, bool rxSincePublish) {
+    const uint32_t elapsed = nowMs - lastPublishMs;
+    if (elapsed >= kStatusPublishIntervalMs) return true;
+    return rxSincePublish && elapsed >= kStatusAfterRxMinGapMs;
+}
+
 MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const GatewayStats& stats) {
     StaticJsonDocument<kStatusJsonCapacity> doc;
     doc["uptime_s"] = stats.uptimeSeconds;
@@ -1011,6 +1020,7 @@ MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const Gate
     doc["wifi_disc_reason"] = stats.wifiDisconnectReason;
     doc["radio_ok"] = stats.radioReady;
     doc["rx_ring_drops"] = stats.rxRingDrops;
+    doc["rx_crc_errors"] = stats.rxCrcErrors;
     doc["reset_reason"] = stats.resetReason;
     doc["reset_cause"] = resetReasonName(stats.resetReason);
     doc["min_free_heap"] = stats.minFreeHeapBytes;
