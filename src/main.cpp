@@ -39,7 +39,6 @@
 #define WIFI_RECONNECT_MS      10000
 #define WAKE_ON_SAVE_MS        10000
 #define WAKE_ON_PACKET_MS      5000
-#define STATUS_PUBLISH_MS      60000
 #define WDT_TIMEOUT_S          30
 // WiFiManager's boot-time connect. Must stay well under WDT_TIMEOUT_S: its
 // default (0) falls back to WiFi.waitForConnectResult()'s 60 s, so a boot
@@ -139,6 +138,9 @@ unsigned long lastScreenUpdate = 0;
 unsigned long screenTimeout = SCREEN_TIMEOUT_MS;
 bool isScreenOn = true;
 unsigned long lastStatusPublish = 0;
+// orchestrator.packetsReceived() at the last status publish: a change means
+// a packet arrived since, so the status goes out early (statusPublishDue()).
+unsigned long packetsAtLastStatus = 0;
 // Global (not function-local) so the config-save handler below can reset it
 // when the base topic/device name changes: otherwise gateway-level
 // discovery (sensors + the restart button) would keep pointing Home
@@ -439,6 +441,7 @@ void publishGatewayStatus() {
   // like a reboot in Home Assistant.
   stats.uptimeSeconds = static_cast<unsigned long>(esp_timer_get_time() / 1000000LL);
   stats.freeHeapBytes = ESP.getFreeHeap();
+  stats.minFreeHeapBytes = ESP.getMinFreeHeap();
   stats.wifiRssi = WiFi.RSSI();
   stats.packetsReceived = orchestrator.packetsReceived();
   stats.ipAddress = WiFi.localIP().toString().c_str();
@@ -739,13 +742,18 @@ void loop() {
   // than never (node discovery is already reset inside the orchestrator).
   if (orchestrator.takeHomeAssistantRestart()) {
     gatewayDiscoverySent = false;
-    lastStatusPublish = millis() - STATUS_PUBLISH_MS - 1;
+    lastStatusPublish = millis() - gateway::kStatusPublishIntervalMs;
   }
 
   // online(), not mqttAdapter.connected(): PubSubClient keeps reporting
   // connected over a dead socket after WiFi drops.
-  if (orchestrator.online() && (millis() - lastStatusPublish > STATUS_PUBLISH_MS)) {
+  // Every minute, and within kStatusAfterRxMinGapMs (5 s) of a received
+  // packet, so packets_rx in HA follows the radio.
+  const bool rxSinceStatus = orchestrator.packetsReceived() != packetsAtLastStatus;
+  if (orchestrator.online() &&
+      gateway::statusPublishDue(lastStatusPublish, millis(), rxSinceStatus)) {
     lastStatusPublish = millis();
+    packetsAtLastStatus = orchestrator.packetsReceived();
     if (!gatewayDiscoverySent) {
       gatewayDiscoverySent = sendGatewayDiscovery();
     }

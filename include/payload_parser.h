@@ -226,6 +226,9 @@ struct GatewayIdentity {
 struct GatewayStats {
     unsigned long uptimeSeconds = 0;
     uint32_t freeHeapBytes = 0;
+    // Lowest free heap since boot (ESP.getMinFreeHeap()): a steadier leak
+    // signal than the current free heap.
+    uint32_t minFreeHeapBytes = 0;
     int32_t wifiRssi = 0;
     unsigned long packetsReceived = 0;
     std::string ipAddress;
@@ -258,6 +261,11 @@ struct GatewayStats {
 // It was 40, which cut longer MQTT passwords and hostnames silently.
 constexpr size_t kConfigFieldLength = 64;
 
+// Name for an esp_reset_reason_t value ("power_on", "task_watchdog",
+// "brownout", ...), "unknown" for anything else. Published as
+// `reset_cause` next to the numeric `reset_reason`.
+const char* resetReasonName(int reason);
+
 // How often main.cpp retries a failed LoRa.begin() from loop(). Failing
 // once must not stop setup(): WiFi, MQTT and OTA stay up for diagnosis.
 constexpr uint32_t kRadioInitRetryMs = 30000;
@@ -266,6 +274,16 @@ constexpr uint32_t kRadioInitRetryMs = 30000;
 // before the first try; `lastAttemptMs`/`nowMs` are millis() values, so the
 // unsigned subtraction survives the 49.7-day wrap.
 bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t nowMs);
+
+// The gateway status (<base>/gateway/state) goes out every
+// kStatusPublishIntervalMs, and also soon after a LoRa packet so HA's
+// "Packets Received" and friends follow the radio: when a packet arrived
+// since the last publish (`rxSincePublish`), it is due once
+// kStatusAfterRxMinGapMs have passed. A burst of packets therefore costs at
+// most one status per gap. millis() values; survives the 49.7-day wrap.
+constexpr uint32_t kStatusPublishIntervalMs = 60000;
+constexpr uint32_t kStatusAfterRxMinGapMs = 5000;
+bool statusPublishDue(uint32_t lastPublishMs, uint32_t nowMs, bool rxSincePublish);
 
 // The gateway's own firmware version, embedded as "sw" in its HA discovery
 // device block (see buildGatewayDiscoveryMessages() and

@@ -132,7 +132,7 @@ with its next packet. After the gateway restarts, nodes show unavailable
 until their next packet.
 
 ### Diagnostic (per node)
-Boot Count
+Wake Count (wake-ups since the node last lost power; was "Boot Count")
 Error
 Sequence
 SNR (dB, of the node's last packet)
@@ -157,14 +157,22 @@ The gateway also publishes its own diagnostic device, covering:
 - Packets Dropped — messages permanently discarded because that queue
   filled up while still offline
 - Uptime
+- Radio RX Buffer Drops — packets lost because the receive buffer was full
+- WiFi Reconnects — how many times WiFi has been recovered since boot
+- WiFi Disconnect Reason — the ESP-IDF reason code of the last disconnect
+- Last Reset Reason — why the gateway last restarted (`power_on`,
+  `software`, `task_watchdog`, `brownout`, ...)
+- Min Free Memory — the lowest free heap since boot, a steadier leak signal
+  than Free Memory
 - A **Restart** button
 
-The gateway state JSON on `<base>/gateway/state` (base topic
-`lora/incoming` by default) also carries `wifi_reconnects` (how many times
-WiFi has been recovered since boot) and `wifi_disc_reason` (the ESP-IDF
-reason code of the last WiFi disconnect). They have no Home Assistant entity
-yet; read them with an MQTT client or a template sensor when chasing WiFi
-drops.
+The counters are published with `state_class: total_increasing` and WiFi
+Signal and both memory sensors with `measurement`, so Home Assistant keeps
+long-term statistics for them.
+
+The gateway publishes these every 60 seconds, and also within 5 seconds of
+each received packet (at most once per 5 seconds), so the packet count in Home
+Assistant follows the radio.
 
 ## Resilience
 

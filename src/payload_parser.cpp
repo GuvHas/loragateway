@@ -737,8 +737,8 @@ std::vector<MqttMessage> buildAutoDiscoveryMessages(const std::string& nodeId,
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "r", "Signal",
                                              "{{ value_json.rssi }}", "dBm", "signal_strength", gateway, "",
                                              -1, swVersion, displayName, kMeasurement));
-    messages.push_back(buildEntityDiscovery("sensor", nodeId, "boot", "Boot Count",
-                                             "{{ value_json.boot | default(0) }}", "restarts", "",
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "boot", "Wake Count",
+                                             "{{ value_json.boot | default(0) }}", "wakes", "",
                                              gateway, "diagnostic", -1, swVersion, displayName));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "seq", "Sequence",
                                              "{{ value_json.seq | default(0) }}", "", "",
@@ -776,13 +776,15 @@ std::vector<MqttMessage> buildGatewayDiscoveryMessages(const GatewayIdentity& ga
 
     auto buildGwSensor = [&](const std::string& suffix, const std::string& nameSuffix,
                               const std::string& valTpl, const std::string& unit,
-                              const std::string& devClass) {
+                              const std::string& devClass, const std::string& stateClass = "") {
         StaticJsonDocument<kDiscoveryJsonCapacity> doc;
         doc["name"] = nameSuffix;  // HA prefixes the device name
         doc["stat_t"] = stateTopic;
         doc["val_tpl"] = valTpl;
-        doc["unit_of_meas"] = unit;
+        // No unit for text sensors: HA would treat them as numeric.
+        if (!unit.empty()) doc["unit_of_meas"] = unit;
         if (!devClass.empty()) doc["dev_cla"] = devClass;
+        if (!stateClass.empty()) doc["stat_cla"] = stateClass;
         doc["uniq_id"] = gwId + "_" + suffix;
         doc["avty_t"] = availTopic;
         doc["ent_cat"] = "diagnostic";
@@ -801,18 +803,31 @@ std::vector<MqttMessage> buildGatewayDiscoveryMessages(const GatewayIdentity& ga
     };
 
     std::vector<MqttMessage> messages;
-    messages.push_back(buildGwSensor("wifi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength"));
-    messages.push_back(buildGwSensor("heap", "Free Memory", "{{ value_json.free_heap }}", "B", ""));
-    messages.push_back(buildGwSensor("pkts", "Packets Received", "{{ value_json.packets_rx }}", "pkts", ""));
+    // Counters are total_increasing: they restart at 0 with the gateway,
+    // which HA's long-term statistics treat as a reset, not a drop.
+    const std::string kMeasurement = "measurement";
+    const std::string kTotal = "total_increasing";
+    messages.push_back(buildGwSensor("wifi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength",
+                                     kMeasurement));
+    messages.push_back(buildGwSensor("heap", "Free Memory", "{{ value_json.free_heap }}", "B", "", kMeasurement));
+    messages.push_back(buildGwSensor("pkts", "Packets Received", "{{ value_json.packets_rx }}", "pkts", "", kTotal));
     messages.push_back(buildGwSensor("queue", "Queue Depth", "{{ value_json.queue_depth }}", "msgs", ""));
     messages.push_back(
-        buildGwSensor("dropped", "Packets Dropped", "{{ value_json.packets_dropped }}", "msgs", ""));
+        buildGwSensor("dropped", "Packets Dropped", "{{ value_json.packets_dropped }}", "msgs", "", kTotal));
     // uptime_s is already published in every gateway status message (see
     // buildGatewayStatusMessage() below) but had no discovery entity, so it
     // was never visible in Home Assistant despite being on the wire.
     messages.push_back(buildGwSensor("uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration"));
     messages.push_back(buildGwSensor("rx_ring_drops", "Radio RX Buffer Drops",
-                                     "{{ value_json.rx_ring_drops }}", "pkts", ""));
+                                     "{{ value_json.rx_ring_drops }}", "pkts", "", kTotal));
+    // Review Q2: in the status JSON before, but only visible as raw MQTT.
+    messages.push_back(buildGwSensor("wifi_reconnects", "WiFi Reconnects",
+                                     "{{ value_json.wifi_reconnects }}", "attempts", "", kTotal));
+    messages.push_back(buildGwSensor("wifi_disc_reason", "WiFi Disconnect Reason",
+                                     "{{ value_json.wifi_disc_reason }}", "", ""));
+    messages.push_back(buildGwSensor("reset_cause", "Last Reset Reason", "{{ value_json.reset_cause }}", "", ""));
+    messages.push_back(buildGwSensor("min_heap", "Min Free Memory", "{{ value_json.min_free_heap }}", "B", "",
+                                     kMeasurement));
     return messages;
 }
 
@@ -854,10 +869,27 @@ std::vector<MqttMessage> buildGatewayCommandDiscoveryMessages(const GatewayIdent
     return messages;
 }
 
+const char* resetReasonName(int reason) {
+    // Indexed by esp_reset_reason_t (ESP-IDF 5).
+    static const char* const kNames[] = {
+        "unknown",      "power_on",  "external", "software", "panic", "int_watchdog",
+        "task_watchdog", "watchdog", "deep_sleep", "brownout", "sdio", "usb",
+        "jtag",         "efuse",     "power_glitch", "cpu_lockup",
+    };
+    if (reason < 0 || reason >= static_cast<int>(sizeof(kNames) / sizeof(kNames[0]))) return "unknown";
+    return kNames[reason];
+}
+
 bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t nowMs) {
     if (ready) return false;
     if (!attempted) return true;
     return static_cast<uint32_t>(nowMs - lastAttemptMs) >= kRadioInitRetryMs;
+}
+
+bool statusPublishDue(uint32_t lastPublishMs, uint32_t nowMs, bool rxSincePublish) {
+    const uint32_t elapsed = nowMs - lastPublishMs;
+    if (elapsed >= kStatusPublishIntervalMs) return true;
+    return rxSincePublish && elapsed >= kStatusAfterRxMinGapMs;
 }
 
 MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const GatewayStats& stats) {
@@ -867,8 +899,6 @@ MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const Gate
     doc["wifi_rssi"] = stats.wifiRssi;
     doc["packets_rx"] = stats.packetsReceived;
     doc["ip"] = stats.ipAddress;
-    doc["enablecrc"] = true;
-    doc["invertiq"] = false;
     doc["onlyknown"] = stats.onlyKnownNodes;
     doc["queue_depth"] = stats.queueDepth;
     doc["packets_dropped"] = stats.packetsDropped;
@@ -877,6 +907,8 @@ MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const Gate
     doc["radio_ok"] = stats.radioReady;
     doc["rx_ring_drops"] = stats.rxRingDrops;
     doc["reset_reason"] = stats.resetReason;
+    doc["reset_cause"] = resetReasonName(stats.resetReason);
+    doc["min_free_heap"] = stats.minFreeHeapBytes;
 
     MqttMessage msg;
     msg.topic = gateway.baseTopic + "/gateway/state";

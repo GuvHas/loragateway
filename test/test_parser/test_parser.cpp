@@ -564,8 +564,9 @@ static void test_build_gateway_discovery_messages_covers_diagnostics(void) {
     std::vector<MqttMessage> messages = buildGatewayDiscoveryMessages(gateway);
 
     // wifi, heap, packets_rx, queue_depth, packets_dropped, uptime,
-    // rx_ring_drops.
-    TEST_ASSERT_EQUAL_UINT32(7, messages.size());
+    // rx_ring_drops, then (Q2) wifi_reconnects, wifi_disc_reason,
+    // reset_cause, min_heap.
+    TEST_ASSERT_EQUAL_UINT32(11, messages.size());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_wifi/config", messages[0].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_queue/config", messages[3].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_dropped/config", messages[4].topic.c_str());
@@ -674,6 +675,25 @@ static void test_config_field_length_holds_long_mqtt_credentials(void) {
 // Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
 // watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
 // now retried from loop() every kRadioInitRetryMs.
+static void test_status_publish_due(void) {
+    const uint32_t P = kStatusPublishIntervalMs;
+    const uint32_t G = kStatusAfterRxMinGapMs;
+    TEST_ASSERT_EQUAL_UINT32(60000, P);
+    TEST_ASSERT_EQUAL_UINT32(5000, G);
+    // No RX: only the regular interval.
+    TEST_ASSERT_FALSE(statusPublishDue(1000, 1000 + P - 1, false));
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + P, false));
+    // RX soon after the last publish waits for the minimum gap...
+    TEST_ASSERT_FALSE(statusPublishDue(1000, 1000 + G - 1, true));
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + G, true));
+    // ...and goes out at once when the last publish is older than that.
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + 30000, true));
+    // millis() wrap
+    TEST_ASSERT_TRUE(statusPublishDue(0xFFFFFFF0u, G, true));
+    TEST_ASSERT_FALSE(statusPublishDue(0xFFFFFFF0u, 5, true));
+    TEST_ASSERT_FALSE(statusPublishDue(0xFFFFFFF0u, G, false));
+}
+
 static void test_radio_init_due(void) {
     const uint32_t r = kRadioInitRetryMs;
     TEST_ASSERT_TRUE(radioInitDue(false, false, 0, 0));          // first attempt
@@ -733,6 +753,7 @@ static void test_build_gateway_status_message(void) {
     // esp_reset_reason_t of this boot (6 = task watchdog).
     TEST_ASSERT_EQUAL_INT(6, doc["reset_reason"].as<int>());
 }
+
 
 // ---------------------------------------------------------------------
 // Binary sensor frame, version 1 (see CLAUDE.md "Binary frame v1").
@@ -1005,6 +1026,97 @@ static const MqttMessage* findDiscovery(const std::vector<MqttMessage>& msgs, co
     return nullptr;
 }
 
+// Review Q2 (2026-12): metrics the gateway already measures become HA
+// entities, the two constant status fields go, and counters get a
+// state_class so HA keeps long-term statistics for them.
+static void test_gateway_discovery_publishes_q2_diagnostics(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildGatewayDiscoveryMessages(gateway);
+
+    struct Expect { const char* suffix; const char* tpl; const char* stateClass; };
+    const Expect expected[] = {
+        {"wifi_reconnects", "{{ value_json.wifi_reconnects }}", "total_increasing"},
+        {"wifi_disc_reason", "{{ value_json.wifi_disc_reason }}", ""},
+        {"reset_cause", "{{ value_json.reset_cause }}", ""},
+        {"min_heap", "{{ value_json.min_free_heap }}", "measurement"},
+        {"heap", "{{ value_json.free_heap }}", "measurement"},
+        {"wifi", "{{ value_json.wifi_rssi }}", "measurement"},
+        {"pkts", "{{ value_json.packets_rx }}", "total_increasing"},
+        {"dropped", "{{ value_json.packets_dropped }}", "total_increasing"},
+        {"rx_ring_drops", "{{ value_json.rx_ring_drops }}", "total_increasing"},
+    };
+    for (const auto& e : expected) {
+        const MqttMessage* msg = findDiscovery(messages, e.suffix);
+        TEST_ASSERT_NOT_NULL_MESSAGE(msg, e.suffix);
+        StaticJsonDocument<1024> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, msg->payload));
+        TEST_ASSERT_EQUAL_STRING(e.tpl, doc["val_tpl"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING((std::string("loragateway_") + e.suffix).c_str(),
+                                 doc["uniq_id"].as<const char*>());
+        if (e.stateClass[0] == '\0') {
+            TEST_ASSERT_FALSE_MESSAGE(doc.containsKey("stat_cla"), e.suffix);
+        } else {
+            TEST_ASSERT_EQUAL_STRING_MESSAGE(e.stateClass, doc["stat_cla"].as<const char*>(), e.suffix);
+        }
+        // Text sensors must not carry a unit, or HA treats them as numeric.
+        if (std::string(e.suffix) == "reset_cause" || std::string(e.suffix) == "wifi_disc_reason") {
+            TEST_ASSERT_FALSE_MESSAGE(doc.containsKey("unit_of_meas"), e.suffix);
+        }
+    }
+}
+
+static void test_status_message_drops_constants_and_adds_q2_fields(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    GatewayStats stats;
+    stats.minFreeHeapBytes = 98765;
+    stats.resetReason = 9;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_FALSE(doc.containsKey("enablecrc"));
+    TEST_ASSERT_FALSE(doc.containsKey("invertiq"));
+    TEST_ASSERT_EQUAL_UINT32(98765, doc["min_free_heap"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_INT(9, doc["reset_reason"].as<int>());
+    TEST_ASSERT_EQUAL_STRING("brownout", doc["reset_cause"].as<const char*>());
+}
+
+static void test_reset_reason_names(void) {
+    // esp_reset_reason_t values from ESP-IDF 5.
+    TEST_ASSERT_EQUAL_STRING("unknown", resetReasonName(0));
+    TEST_ASSERT_EQUAL_STRING("power_on", resetReasonName(1));
+    TEST_ASSERT_EQUAL_STRING("external", resetReasonName(2));
+    TEST_ASSERT_EQUAL_STRING("software", resetReasonName(3));
+    TEST_ASSERT_EQUAL_STRING("panic", resetReasonName(4));
+    TEST_ASSERT_EQUAL_STRING("int_watchdog", resetReasonName(5));
+    TEST_ASSERT_EQUAL_STRING("task_watchdog", resetReasonName(6));
+    TEST_ASSERT_EQUAL_STRING("watchdog", resetReasonName(7));
+    TEST_ASSERT_EQUAL_STRING("deep_sleep", resetReasonName(8));
+    TEST_ASSERT_EQUAL_STRING("brownout", resetReasonName(9));
+    TEST_ASSERT_EQUAL_STRING("sdio", resetReasonName(10));
+    TEST_ASSERT_EQUAL_STRING("usb", resetReasonName(11));
+    TEST_ASSERT_EQUAL_STRING("jtag", resetReasonName(12));
+    TEST_ASSERT_EQUAL_STRING("efuse", resetReasonName(13));
+    TEST_ASSERT_EQUAL_STRING("power_glitch", resetReasonName(14));
+    TEST_ASSERT_EQUAL_STRING("cpu_lockup", resetReasonName(15));
+    TEST_ASSERT_EQUAL_STRING("unknown", resetReasonName(99));
+    TEST_ASSERT_EQUAL_STRING("unknown", resetReasonName(-1));
+}
+
+// "Boot Count" counts wakes (loratemp bumps it on every deep-sleep wake),
+// not restarts. Only the name and unit change: the uniq_id stays, so HA
+// keeps the entity and its history.
+static void test_boot_entity_is_named_wake_count(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("kitchen", gateway);
+    const MqttMessage* boot = findDiscovery(messages, "boot");
+    TEST_ASSERT_NOT_NULL(boot);
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, boot->payload));
+    TEST_ASSERT_EQUAL_STRING("Wake Count", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("wakes", doc["unit_of_meas"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("lora_kitchen_boot", doc["uniq_id"].as<const char*>());
+}
+
+
 // Temperature goes to Home Assistant in 0.1 degree steps and humidity in
 // whole percent, whatever precision the node sent (JSON nodes can send more).
 static void test_state_message_rounds_temperature_and_humidity(void) {
@@ -1276,12 +1388,17 @@ int main(int argc, char** argv) {
     RUN_TEST(test_node_offline_after_allows_for_missed_reports_and_critical_sleep);
     RUN_TEST(test_radio_profile_matches_nodes);
     RUN_TEST(test_build_gateway_status_message);
+    RUN_TEST(test_gateway_discovery_publishes_q2_diagnostics);
+    RUN_TEST(test_status_message_drops_constants_and_adds_q2_fields);
+    RUN_TEST(test_reset_reason_names);
+    RUN_TEST(test_boot_entity_is_named_wake_count);
     RUN_TEST(test_binary_v2_session_id_decodes);
     RUN_TEST(test_binary_v2_session_length_and_zero_rejected);
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
     RUN_TEST(test_config_field_length_holds_long_mqtt_credentials);
+    RUN_TEST(test_status_publish_due);
     RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();
