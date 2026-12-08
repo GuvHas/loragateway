@@ -209,6 +209,12 @@ to save one byte.
   that resend, and the gateway's `online` stays pending until every node's
   availability write has succeeded; a failed write is retried on the next
   tick.
+- The gateway subscribes to its own `<base>/gateway/status`. When a stale
+  `offline` lands there while it is connected (the last will of a previous
+  connection the broker timed out after this one said `online`), it
+  republishes `online`, still after the nodes' availability. The MQTT client
+  id is the device name plus the last 3 MAC bytes, stable per board, so the
+  broker normally replaces the old session at connect instead.
 - RAM only. Removing a node clears its retained availability.
 
 ## Rules that exist because something broke

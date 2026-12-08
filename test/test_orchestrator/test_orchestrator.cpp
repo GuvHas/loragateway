@@ -2127,6 +2127,60 @@ static void test_reconnect_recomputes_expiry_before_publishing(void) {
     TEST_ASSERT_EQUAL_INT(-1, rig.mqtt.logIndexOf(kKitchenAvail, "online"));
 }
 
+// 2026-12-08 bench: the gateway restarted and announced "online", then the
+// broker timed out the previous, dead connection and published its last
+// will "offline" on the same retained topic. Every entity uses that topic,
+// so Home Assistant showed nothing until the next reconnect. The gateway
+// listens on its own status topic and republishes "online" -- after the
+// nodes' availability, as on connect -- whenever a stale "offline" lands
+// there while it is connected.
+static void test_stale_last_will_on_gateway_status_is_corrected(void) {
+    AvailRig rig;
+    rig.mqtt.connected_ = false;
+    rig.at(1 * kMin);  // reconnect: node offline, then gateway online
+    TEST_ASSERT_TRUE(rig.mqtt.connected_);
+    TEST_ASSERT_EQUAL_UINT32(1, rig.mqtt.subscribeCallsFor(kGatewayStatus));
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.retained[kGatewayStatus].c_str());
+
+    // The previous session's will arrives late.
+    rig.mqtt.retained[kGatewayStatus] = "offline";
+    rig.mqtt.simulateIncomingMessage(kGatewayStatus, "offline");
+    rig.mqtt.publishLog.clear();
+    rig.at(1 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.retained[kGatewayStatus].c_str());
+    TEST_ASSERT_EQUAL_INT(0, rig.mqtt.logIndexOf(kGatewayStatus, "online"));
+
+    // Its own "online" echoing back is not a reason to publish again.
+    rig.mqtt.simulateIncomingMessage(kGatewayStatus, "online");
+    rig.mqtt.publishLog.clear();
+    rig.at(1 * kMin + 2);
+    TEST_ASSERT_EQUAL_INT(-1, rig.mqtt.logIndexOf(kGatewayStatus, "online"));
+}
+
+// The correction still waits for the nodes: a node whose availability write
+// is pending keeps the gateway's "online" back, as on connect.
+static void test_status_correction_waits_for_node_availability(void) {
+    AvailRig rig;
+    rig.mqtt.connected_ = false;
+    rig.at(1 * kMin);
+    rig.packet(10);  // node online, offline after 125 min (interval unknown)
+
+    rig.mqtt.retained[kGatewayStatus] = "offline";
+    rig.mqtt.simulateIncomingMessage(kGatewayStatus, "offline");
+    rig.mqtt.failNextPublishes[kKitchenAvail] = 1;
+    rig.mqtt.publishLog.clear();
+    rig.at(127 * kMin);  // node expires; its "offline" write fails
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.retained[kGatewayStatus].c_str());
+    TEST_ASSERT_EQUAL_INT(-1, rig.mqtt.logIndexOf(kGatewayStatus, "online"));
+
+    rig.at(127 * kMin + 1);
+    int nodeOffline = rig.mqtt.logIndexOf(kKitchenAvail, "offline");
+    int gatewayOnline = rig.mqtt.logIndexOf(kGatewayStatus, "online");
+    TEST_ASSERT_TRUE(nodeOffline >= 0);
+    TEST_ASSERT_TRUE(gatewayOnline > nodeOffline);
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.retained[kGatewayStatus].c_str());
+}
+
 // A long outage must not become the learned report interval: the first
 // packet back after the node went offline does not teach one, so the next
 // silence is judged by the last credible interval (17 min), not 18 hours.
@@ -3064,6 +3118,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_fake_mqtt_retained_state_follows_successful_publishes);
     RUN_TEST(test_gateway_online_waits_for_failed_node_availability);
     RUN_TEST(test_reconnect_recomputes_expiry_before_publishing);
+    RUN_TEST(test_stale_last_will_on_gateway_status_is_corrected);
+    RUN_TEST(test_status_correction_waits_for_node_availability);
     RUN_TEST(test_outage_does_not_inflate_report_interval);
     RUN_TEST(test_late_packet_does_not_teach_interval_even_before_offline_tick);
     RUN_TEST(test_pending_node_has_no_availability);

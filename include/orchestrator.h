@@ -331,6 +331,8 @@ private:
 
     bool homeAssistantRestarted_ = false;
     bool haStatusSubscribed_ = false;
+    // Subscribed to our own <base>/gateway/status (see subscribeToCommands()).
+    bool gatewayStatusSubscribed_ = false;
 
     bool restartRequested_ = false;
     std::string restartReason_;

@@ -129,7 +129,17 @@ bool Esp32MqttClient::connected() {
 }
 
 bool Esp32MqttClient::connect() {
-    String clientId = String(deviceNamePrefix_.c_str()) + "-" + String(random(0xffff), HEX);
+    // Stable per board (device name + MAC), not random: with the same id
+    // the broker drops the previous, dead connection at connect and sends
+    // its last will "offline" then, before this session says "online". A
+    // random id left that old session open until its keepalive ran out, so
+    // the will landed after "online" (the orchestrator also corrects that).
+    // getEfuseMac() holds the MAC's first byte in its lowest bits, so bits
+    // 24-47 are the last three bytes, the part unique to this board.
+    uint64_t mac = ESP.getEfuseMac();
+    char suffix[7];
+    snprintf(suffix, sizeof(suffix), "%06x", static_cast<unsigned>((mac >> 24) & 0xFFFFFF));
+    String clientId = String(deviceNamePrefix_.c_str()) + "-" + suffix;
     bool ok = client_.connect(clientId.c_str(), user_.c_str(), pass_.c_str(), lwtTopic_.c_str(), 1,
                                true, "offline");
     // The retained "online" is published by GatewayOrchestrator, after the
