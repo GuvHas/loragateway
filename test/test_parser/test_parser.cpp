@@ -394,7 +394,7 @@ static void test_build_auto_discovery_messages_covers_all_entities(void) {
     std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("Kitchen", gateway);
 
     TEST_ASSERT_EQUAL_UINT32(kNodeDiscoveryEntityCount, messages.size());
-    TEST_ASSERT_EQUAL_UINT32(15, kNodeDiscoveryEntityCount);
+    TEST_ASSERT_EQUAL_UINT32(16, kNodeDiscoveryEntityCount);
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/lora_kitchen_t/config", messages[0].topic.c_str());
 
     // Deserializing (rather than just measuring) a document needs more pool
@@ -1198,7 +1198,7 @@ static void test_discovery_has_node_health_entities(void) {
     GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
     auto messages = buildAutoDiscoveryMessages("kitchen", gateway);
     TEST_ASSERT_EQUAL_UINT32(kNodeDiscoveryEntityCount, messages.size());
-    TEST_ASSERT_EQUAL_UINT32(15, kNodeDiscoveryEntityCount);
+    TEST_ASSERT_EQUAL_UINT32(16, kNodeDiscoveryEntityCount);
     struct Expect { const char* suffix; const char* name; const char* tpl; bool counter; };
     const Expect expected[] = {
         {"rst", "Last Reset Reason", "{{ value_json.rst }}", false},
@@ -1224,6 +1224,55 @@ static void test_discovery_has_node_health_entities(void) {
         }
     }
 }
+
+// Review O5: battery percent from the node's voltage, on a single-cell
+// LiPo resting-voltage curve, so HA battery cards and low-battery
+// automations work without a template.
+static void test_lipo_battery_percent(void) {
+    TEST_ASSERT_EQUAL_INT(100, lipoBatteryPercent(4.25f));
+    TEST_ASSERT_EQUAL_INT(100, lipoBatteryPercent(4.20f));
+    TEST_ASSERT_EQUAL_INT(50, lipoBatteryPercent(3.84f));
+    TEST_ASSERT_EQUAL_INT(58, lipoBatteryPercent(3.86f));  // halfway 55..60
+    TEST_ASSERT_EQUAL_INT(0, lipoBatteryPercent(3.27f));
+    TEST_ASSERT_EQUAL_INT(0, lipoBatteryPercent(2.00f));
+    int last = -1;
+    for (int mv = 3000; mv <= 4300; mv += 10) {
+        int pct = lipoBatteryPercent(mv / 1000.0f);
+        TEST_ASSERT_TRUE(pct >= last);  // never goes down as voltage rises
+        TEST_ASSERT_TRUE(pct >= 0 && pct <= 100);
+        last = pct;
+    }
+}
+
+static void test_state_and_discovery_carry_battery_percent(void) {
+    SensorReading r;
+    r.id = "n";
+    LinkQuality link;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
+    TEST_ASSERT_TRUE(doc.containsKey("bat_pct"));
+    TEST_ASSERT_TRUE(doc["bat_pct"].isNull());  // no voltage, no percent
+    r.batteryVoltage = 3.84f;
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
+    TEST_ASSERT_EQUAL_INT(50, doc["bat_pct"].as<int>());
+
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    auto messages = buildAutoDiscoveryMessages("kitchen", gateway);
+    const MqttMessage* m = findDiscovery(messages, "bat_pct");
+    TEST_ASSERT_NOT_NULL(m);
+    StaticJsonDocument<1536> d;
+    TEST_ASSERT_FALSE(deserializeJson(d, m->payload));
+    TEST_ASSERT_EQUAL_STRING("Battery Level", d["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("{{ value_json.bat_pct }}", d["val_tpl"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("%", d["unit_of_meas"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("battery", d["dev_cla"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("measurement", d["stat_cla"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("lora_kitchen_bat_pct", d["uniq_id"].as<const char*>());
+    // The existing voltage entity keeps its id.
+    TEST_ASSERT_NOT_NULL(findDiscovery(messages, "v"));
+}
+
 
 // Temperature goes to Home Assistant in 0.1 degree steps and humidity in
 // whole percent, whatever precision the node sent (JSON nodes can send more).
@@ -1505,6 +1554,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_lipo_battery_percent);
+    RUN_TEST(test_state_and_discovery_carry_battery_percent);
     RUN_TEST(test_binary_extension_block_decodes);
     RUN_TEST(test_binary_extension_unknown_types_are_skipped);
     RUN_TEST(test_binary_extension_malformed_is_rejected);

@@ -176,7 +176,7 @@ gateway and every node in one session.
 | `<base>/gateway/state` | yes | Gateway diagnostics JSON, including `rx_ring_drops` (packets lost because the receive ring was full, separate from `packets_dropped`, the MQTT queue evictions), `reset_reason` (`esp_reset_reason()`, with its name in `reset_cause`), `min_free_heap` and `uptime_s` (64-bit timer, no 49.7-day wrap) |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
-| `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (15) entities per node |
+| `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (16) entities per node |
 | `homeassistant/<component>/<gateway slug>_<suffix>/config` | yes | Gateway discovery |
 
 ### Precision in the node state
@@ -202,6 +202,9 @@ to save one byte.
   `null` when the payload has no `seq`. Duplicates do not change it. A gap
   counts as at most 100 lost packets. RAM only, so it also starts over when
   the gateway restarts.
+- `bat_pct` is the battery charge estimated from `v` on a single-cell LiPo
+  curve (`lipoBatteryPercent()`, 4.20 V = 100 %, 3.27 V = 0 %), null when
+  `v` is.
 - `rst`, `wdt`, `bo` and `rif` are the node's last reported reset reason
   and fault counters (see "Extension block"), null until reported.
 - `sess_chg` is the node's observed v2 session changes (see "v2 session
@@ -286,9 +289,9 @@ to save one byte.
   of an older queued one was overwritten when the queue drained, so the
   broker kept the older reading (seq 12 then 11) while the node looked online.
 - **`tick()` must return in bounded time.** It drains at most 20 packets, and
-  the offline queue holds at most 32 messages, dropping the oldest. 32 is
-  enough for two nodes first seen during a broker outage (16 messages each:
-  15 discovery configs and the reading). Adding node entities shrinks that.
+  the offline queue holds at most 40 messages, dropping the oldest. 40 is
+  enough for two nodes first seen during a broker outage (17 messages each:
+  16 discovery configs and the reading). Adding node entities shrinks that.
 - **LoRa receive runs in the DIO0 interrupt.** That code must be `IRAM_ATTR`,
   must not allocate and must not log. `LoRa.onReceive()` takes a plain function
   pointer, hence the static trampoline. PubSubClient's callback is a

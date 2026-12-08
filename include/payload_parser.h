@@ -306,6 +306,12 @@ constexpr const char* kRestartCommandPayload = "PRESS";
 
 std::string availabilityTopic(const std::string& baseTopic);
 
+// Charge in percent (0 to 100, rounded) for a single-cell LiPo at
+// `volts`, by linear interpolation on a typical resting-voltage curve
+// (4.20 V full, 3.27 V empty). An estimate: voltage under load and cell
+// age shift it by a few percent. Published as "bat_pct" (review O5).
+int lipoBatteryPercent(float volts);
+
 // Per-node availability topic, "<baseTopic>/<lowercased id>/availability":
 // retained "online" or "offline", published by the gateway from when it last
 // received a fresh LoRa packet from the node (see GatewayOrchestrator).
@@ -373,7 +379,7 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading,
                                      const std::string& topic);
 
 // Number of Home Assistant entities (discovery configs) per sensor node.
-constexpr size_t kNodeDiscoveryEntityCount = 15;
+constexpr size_t kNodeDiscoveryEntityCount = 16;
 
 // Home Assistant MQTT-discovery configs for one sensor node (temperature,
 // humidity, battery voltage, signal, boot count, sequence, low-battery,

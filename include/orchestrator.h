@@ -41,8 +41,10 @@ public:
     // Bound on the store-and-forward queue used while MQTT is unreachable.
     // Beyond this, the oldest queued message is dropped to make room for
     // the newest one (see enqueueOrPublish()), and droppedMessageCount()
-    // increments.
-    static constexpr size_t kMaxQueuedMessages = 32;
+    // increments. 40 holds two nodes first seen during a broker outage
+    // (kNodeDiscoveryEntityCount configs plus the reading each, 34) with
+    // some room; each queued discovery config is under 1 KB of heap.
+    static constexpr size_t kMaxQueuedMessages = 40;
 
     // Bound on how many LoRa packets a single tick() will drain from the HAL
     // (see ingestLoRaPacket()). The LoRa link is unauthenticated (a node id
