@@ -159,6 +159,10 @@ The gateway also publishes its own diagnostic device, covering:
 - Uptime
 - A **Restart** button
 
+The gateway publishes these every 60 seconds, and also within 5 seconds of
+each received packet (at most once per 5 seconds), so the packet count in Home
+Assistant follows the radio.
+
 The gateway state JSON on `<base>/gateway/state` (base topic
 `lora/incoming` by default) also carries `wifi_reconnects` (how many times
 WiFi has been recovered since boot) and `wifi_disc_reason` (the ESP-IDF

@@ -860,6 +860,12 @@ bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t n
     return static_cast<uint32_t>(nowMs - lastAttemptMs) >= kRadioInitRetryMs;
 }
 
+bool statusPublishDue(uint32_t lastPublishMs, uint32_t nowMs, bool rxSincePublish) {
+    const uint32_t elapsed = nowMs - lastPublishMs;
+    if (elapsed >= kStatusPublishIntervalMs) return true;
+    return rxSincePublish && elapsed >= kStatusAfterRxMinGapMs;
+}
+
 MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const GatewayStats& stats) {
     StaticJsonDocument<kStatusJsonCapacity> doc;
     doc["uptime_s"] = stats.uptimeSeconds;
