@@ -1763,6 +1763,25 @@ static void test_v2_node_ignores_v1_packets_until_removed(void) {
     TEST_ASSERT_TRUE(doc["sess_chg"].isNull());  // a v1 node again
 }
 
+// The downgrade path also clears the legacy (v1) watermark: a node that ran
+// v1 up to (2000, 2000), then v2, then is reflashed back to v1 restarts its
+// counters low, and boot need not be 1 if its first packet was missed.
+// Remove + re-approve must let that v1 packet through.
+static void test_v2_downgrade_clears_legacy_watermark(void) {
+    SessionRig rig;
+    rig.send(R"({"id":"kitchen","t":20.0,"h":40.0,"v":4.0,"boot":2000,"seq":2000,"lb":0,"err":"none"})");
+    TEST_ASSERT_EQUAL_UINT32(2000, rig.state()["seq"].as<uint32_t>());
+    rig.send(v2Frame(3, 3, 0xCAFE));
+    TEST_ASSERT_EQUAL_UINT32(3, rig.state()["seq"].as<uint32_t>());
+
+    TEST_ASSERT_TRUE(rig.orchestrator.removeNode("kitchen"));
+    TEST_ASSERT_TRUE(rig.orchestrator.approveNode("kitchen"));
+    rig.send(R"({"id":"kitchen","t":21.0,"h":41.0,"v":4.0,"boot":2,"seq":2,"lb":0,"err":"none"})");
+    auto doc = rig.state();
+    TEST_ASSERT_EQUAL_UINT32(2, doc["seq"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(2, doc["boot"].as<uint32_t>());
+}
+
 // A gateway restart forgets sessions: the first session seen is a baseline
 // and is not counted as a change.
 static void test_v2_first_session_after_gateway_restart_is_baseline(void) {
@@ -3055,6 +3074,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_v2_remembers_four_retired_sessions);
     RUN_TEST(test_v2_same_session_orders_by_seq_with_wrap);
     RUN_TEST(test_v2_node_ignores_v1_packets_until_removed);
+    RUN_TEST(test_v2_downgrade_clears_legacy_watermark);
     RUN_TEST(test_v2_first_session_after_gateway_restart_is_baseline);
     RUN_TEST(test_pending_node_version_is_persisted_only_on_approval);
     RUN_TEST(test_pending_nodes_are_bounded);
