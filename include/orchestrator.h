@@ -31,6 +31,11 @@ struct QueuedMessage {
     std::string discoveryNodeId;
 };
 
+// Publishes every message retained, in order, stopping at the first failed
+// write. Returns true only if all of them went out. Replaying a partial batch
+// is safe for discovery configs: their topics and unique ids are stable.
+bool publishAllRetained(IMqttClient& mqtt, const std::vector<MqttMessage>& messages);
+
 class GatewayOrchestrator {
 public:
     // Bound on the store-and-forward queue used while MQTT is unreachable.

@@ -221,7 +221,23 @@ bool GatewayOrchestrator::removeNode(const std::string& id) {
     // rather than inheriting whatever firmware version the old device last
     // reported under this id.
     swVersionByNode_.erase(id);
-    lossByNode_.erase(id);
+    // The dedup watermark and loss window are keyed by the packet's spelling
+    // of the id, while the allowlist matches case-insensitively. Clearing
+    // the watermark lets remove + re-approve recover a node whose counters
+    // restarted without the gateway seeing its boot == 1 packet (a missed
+    // first packet after a battery swap or brownout).
+    const std::string removedId = toLowerAscii(id);
+    auto eraseIdAnyCase = [&removedId](auto& byNode) {
+        for (auto it = byNode.begin(); it != byNode.end();) {
+            if (toLowerAscii(it->first) == removedId) {
+                it = byNode.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    eraseIdAnyCase(lastSeenByNode_);
+    eraseIdAnyCase(lossByNode_);
     presenceByNode_.erase(toLowerAscii(id));
     store_.saveNodeVersionsCsv(serializeNodeVersions(swVersionByNode_));
     if (nameByNode_.erase(id) > 0) store_.saveNodeNamesCsv(serializeNodeVersions(nameByNode_));
@@ -412,6 +428,13 @@ bool GatewayOrchestrator::attemptMqttReconnect() {
     return false;
 }
 
+bool publishAllRetained(IMqttClient& mqtt, const std::vector<MqttMessage>& messages) {
+    for (const auto& msg : messages) {
+        if (!mqtt.publish(msg.topic, msg.payload, true)) return false;
+    }
+    return true;
+}
+
 bool GatewayOrchestrator::subscribeToCommands() {
     if (!commandsSubscribed_) {
         commandsSubscribed_ = mqtt_.subscribe(
@@ -424,9 +447,14 @@ bool GatewayOrchestrator::subscribeToCommands() {
                 // redelivered by the broker on every future subscribe (i.e.
                 // every MQTT reconnect), causing an infinite reboot loop that
                 // only clearing the broker's retained message by hand could
-                // break.
-                mqtt_.publish(topic, "", true);
-                requestRestart("MQTT command");
+                // break. A failed clear therefore skips the restart: the
+                // gateway stays up and the operator can press again, rather
+                // than risk a retained PRESS rebooting it on every
+                // reconnect. A successful publish is only a local write, not
+                // a broker acknowledgement.
+                if (mqtt_.publish(topic, "", true)) {
+                    requestRestart("MQTT command");
+                }
             });
     }
     if (!haStatusSubscribed_) {
@@ -458,8 +486,11 @@ void GatewayOrchestrator::flushQueue() {
 
 void GatewayOrchestrator::enqueueOrPublish(const MqttMessage& msg, bool retain,
                                             const std::string& discoveryNodeId) {
-    // online(), not mqtt_.connected(): see online()'s comment.
-    if (online() && mqtt_.publish(msg.topic, msg.payload, retain)) {
+    // online(), not mqtt_.connected(): see online()'s comment. Never jump
+    // the queue: a newer retained state published ahead of an older queued
+    // one would be overwritten when the queue drains, leaving the broker
+    // holding the older reading.
+    if (outboundQueue_.empty() && online() && mqtt_.publish(msg.topic, msg.payload, retain)) {
         onMessagePublished(discoveryNodeId);
         return;
     }
