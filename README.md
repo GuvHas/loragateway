@@ -138,6 +138,9 @@ Sequence
 SNR (dB, of the node's last packet)
 Packet Loss (%, of the node's last 100 expected packets, from gaps in
 `seq`; starts over when the node loses power or is reflashed)
+Last Reset Reason, Watchdog Resets, Brownouts, Radio Init Failures (from
+nodes with reset reporting; unknown until the node first reports them, and
+after a gateway restart until its next report)
 
 Temperature, Humidity, Battery, Signal and SNR are published with
 `state_class: measurement`, so Home Assistant keeps long-term statistics

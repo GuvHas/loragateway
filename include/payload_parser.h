@@ -34,6 +34,15 @@ std::string sensorErrorToString(SensorError err);
 // Parsed sensor reading
 // ---------------------------------------------------------------------
 
+// Node fault counters from the frame extension block (TLV 0x03). The node
+// keeps them in RTC_NOINIT memory, so they survive watchdog resets and
+// brownouts and start over only on a power loss. Each saturates at 255.
+struct NodeFaultCounters {
+    uint8_t watchdogResets = 0;     // task/interrupt watchdog and panic resets
+    uint8_t brownouts = 0;
+    uint8_t radioInitFailures = 0;  // wakes whose LoRa.begin() failed (nothing sent)
+};
+
 struct SensorReading {
     std::string id; // sanitized: safe to use as an MQTT topic segment
     std::optional<float> temperatureC;
@@ -64,6 +73,14 @@ struct SensorReading {
     // cold boot and keeps through deep sleep. A new id means the node lost
     // power, whatever its counters say. Absent on v1 frames and JSON.
     std::optional<uint32_t> sessionId;
+    // Frame extension block (flag bit 4), each present only when the frame
+    // carried that entry:
+    // esp_reset_reason_t of the node's last reset (TLV 0x01).
+    std::optional<uint8_t> resetReason;
+    // Longest gap in minutes until the node's next packet (TLV 0x02), sent
+    // by nodes that skip unchanged readings (loratemp SEND_ON_CHANGE).
+    std::optional<uint8_t> maxIntervalMin;
+    std::optional<NodeFaultCounters> faults;  // TLV 0x03
 };
 
 enum class ParseError {
@@ -338,6 +355,10 @@ struct LinkQuality {
     // Session changes observed for a v2 node since this gateway started
     // ("sess_chg"); empty (null) for nodes that never sent a session id.
     std::optional<uint32_t> sessionChanges;
+    // Last node health reported in a frame extension block (see
+    // SensorReading); kept by the gateway between reports, null until then.
+    std::optional<int> resetReason;
+    std::optional<NodeFaultCounters> faults;
 };
 
 // Packet loss for one node over its last kWindow expected packets, from
@@ -367,7 +388,7 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading,
                                      const std::string& topic);
 
 // Number of Home Assistant entities (discovery configs) per sensor node.
-constexpr size_t kNodeDiscoveryEntityCount = 11;
+constexpr size_t kNodeDiscoveryEntityCount = 15;
 
 // Home Assistant MQTT-discovery configs for one sensor node (temperature,
 // humidity, battery voltage, signal, boot count, sequence, low-battery,

@@ -11,7 +11,7 @@ namespace gateway {
 
 namespace {
 
-constexpr size_t kSensorJsonCapacity = 512;
+constexpr size_t kSensorJsonCapacity = 768;
 // 700, not 600: the "sw" (firmware version) field on the gateway's own
 // discovery entities' nested "dev" object pushed the previous 600-byte
 // capacity just over the edge, which ArduinoJson handles by silently
@@ -352,7 +352,11 @@ namespace {
 constexpr uint8_t kFlagLowBattery = 0x01;
 constexpr uint8_t kFlagSensorError = 0x02;
 constexpr uint8_t kFlagSwPresent = 0x04;
-constexpr uint8_t kFlagSessionPresent = 0x08;  // v2: 4-byte session id at the end
+constexpr uint8_t kFlagSessionPresent = 0x08;  // v2: 4-byte session id
+constexpr uint8_t kFlagExtension = 0x10;       // extension block after everything else
+constexpr uint8_t kExtResetReason = 0x01;      // u8 esp_reset_reason_t
+constexpr uint8_t kExtMaxInterval = 0x02;      // u8 minutes, at least 1
+constexpr uint8_t kExtFaultCounters = 0x03;    // u8 watchdog, u8 brownout, u8 radio-init fails
 constexpr size_t kSessionBytes = 4;
 constexpr int16_t kNullTemperature = INT16_MIN;   // 0x8000
 constexpr uint16_t kNullHumidity = 0xFFFF;
@@ -398,7 +402,21 @@ ParseResult parseBinarySensorFrame(const uint8_t* data, size_t length) {
             return result;
         }
     }
-    if (length != swEnd + sessionBytes) {
+    const bool hasExt = (flags & kFlagExtension) != 0;
+    const size_t extStart = swEnd + sessionBytes;  // ext_len byte, if hasExt
+    size_t extLen = 0;
+    if (hasExt) {
+        if (length < extStart + 1) {
+            result.error = ParseError::BadFrame;
+            return result;
+        }
+        extLen = data[extStart];
+        if (extLen == 0) {
+            result.error = ParseError::BadFrame;
+            return result;
+        }
+    }
+    if (length != extStart + (hasExt ? 1 + extLen : 0)) {
         result.error = ParseError::BadFrame;
         return result;
     }
@@ -444,6 +462,45 @@ ParseResult parseBinarySensorFrame(const uint8_t* data, size_t length) {
         reading.swVersion = std::string(reinterpret_cast<const char*>(data + fixedEnd + 1), swLen);
     }
     if (hasSession) reading.sessionId = sessionId;
+
+    // Extension entries: type, len, value. Unknown types are skipped, so a
+    // newer node's fields do not break this gateway; a known type with the
+    // wrong length, or an entry running past the block, rejects the frame.
+    if (hasExt) {
+        const uint8_t* e = data + extStart + 1;
+        size_t pos = 0;
+        while (pos < extLen) {
+            if (extLen - pos < 2) {
+                result.error = ParseError::BadFrame;
+                return result;
+            }
+            const uint8_t type = e[pos];
+            const size_t len = e[pos + 1];
+            pos += 2;
+            if (extLen - pos < len) {
+                result.error = ParseError::BadFrame;
+                return result;
+            }
+            const uint8_t* v = e + pos;
+            pos += len;
+            switch (type) {
+                case kExtResetReason:
+                    if (len != 1) { result.error = ParseError::BadFrame; return result; }
+                    reading.resetReason = v[0];
+                    break;
+                case kExtMaxInterval:
+                    if (len != 1 || v[0] == 0) { result.error = ParseError::BadFrame; return result; }
+                    reading.maxIntervalMin = v[0];
+                    break;
+                case kExtFaultCounters:
+                    if (len != 3) { result.error = ParseError::BadFrame; return result; }
+                    reading.faults = NodeFaultCounters{v[0], v[1], v[2]};
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
 
     result.reading = reading;
     return result;
@@ -620,6 +677,16 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading, const LinkQual
     if (link.snr.has_value()) doc["snr"] = *link.snr; else doc["snr"] = nullptr;
     if (link.lossPct.has_value()) doc["loss"] = *link.lossPct; else doc["loss"] = nullptr;
     if (link.sessionChanges.has_value()) doc["sess_chg"] = *link.sessionChanges; else doc["sess_chg"] = nullptr;
+    if (link.resetReason.has_value()) doc["rst"] = resetReasonName(*link.resetReason); else doc["rst"] = nullptr;
+    if (link.faults.has_value()) {
+        doc["wdt"] = link.faults->watchdogResets;
+        doc["bo"] = link.faults->brownouts;
+        doc["rif"] = link.faults->radioInitFailures;
+    } else {
+        doc["wdt"] = nullptr;
+        doc["bo"] = nullptr;
+        doc["rif"] = nullptr;
+    }
 
     MqttMessage msg;
     msg.topic = topic;
@@ -762,6 +829,19 @@ std::vector<MqttMessage> buildAutoDiscoveryMessages(const std::string& nodeId,
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "sess_chg", "Observed Session Changes",
                                              "{{ value_json.sess_chg }}", "", "", gateway, "diagnostic",
                                              -1, swVersion, displayName, "total_increasing"));
+    // Node health from the frame extension block (review A2): why the node
+    // last reset, and fault counters that survive its resets but not a
+    // power loss (total_increasing, so HA treats a drop to 0 as a reset).
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "rst", "Last Reset Reason", "{{ value_json.rst }}",
+                                             "", "", gateway, "diagnostic", -1, swVersion, displayName));
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "wdt", "Watchdog Resets", "{{ value_json.wdt }}",
+                                             "", "", gateway, "diagnostic", -1, swVersion, displayName,
+                                             "total_increasing"));
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "bo", "Brownouts", "{{ value_json.bo }}", "", "",
+                                             gateway, "diagnostic", -1, swVersion, displayName, "total_increasing"));
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "rif", "Radio Init Failures", "{{ value_json.rif }}",
+                                             "", "", gateway, "diagnostic", -1, swVersion, displayName,
+                                             "total_increasing"));
     return messages;
 }
 
