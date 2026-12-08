@@ -904,14 +904,15 @@ static void test_sw_change_during_in_flight_discovery_is_applied_once_batch_comp
     clock.advance(gateway::GatewayOrchestrator::kDefaultMqttReconnectBackoffMs);
     orchestrator.tick();
 
-    // kD (v1) + kD (v2, republished the instant the v1 batch completed) + 2
-    // state messages.
+    // kD (v1) + 2 state messages + kD (v2, queued the instant the v1 batch
+    // completed, behind the state messages already waiting: nothing jumps
+    // the queue).
     TEST_ASSERT_EQUAL_UINT32(2 * kD + 2, mqtt.published.size());
     TEST_ASSERT_EQUAL_UINT32(0, orchestrator.queuedMessageCount());
     for (size_t i = 0; i < kD; ++i) {
         TEST_ASSERT_TRUE(mqtt.published[i].payload.find("\"v1\"") != std::string::npos);
     }
-    for (size_t i = kD; i < 2 * kD; ++i) {
+    for (size_t i = kD + 2; i < 2 * kD + 2; ++i) {
         TEST_ASSERT_TRUE(mqtt.published[i].payload.find("\"v2\"") != std::string::npos);
     }
 }
@@ -1043,10 +1044,10 @@ static void test_node_name_during_in_flight_discovery_is_applied_once_batch_comp
     mqtt.connectShouldSucceed = true;
     clock.advance(gateway::GatewayOrchestrator::kDefaultMqttReconnectBackoffMs);
     orchestrator.tick();
-    // The old batch completes before its queued state message goes out, so
-    // the renamed batch comes straight after it.
+    // The old batch completes before its queued state message goes out;
+    // the renamed batch queues behind that state message.
     TEST_ASSERT_EQUAL_UINT32(2 * kD + 1, mqtt.published.size());
-    for (size_t i = kD; i < 2 * kD; ++i) {
+    for (size_t i = kD + 1; i < 2 * kD + 1; ++i) {
         TEST_ASSERT_TRUE(mqtt.published[i].payload.find("\"Kitchen\"") != std::string::npos);
     }
 }
@@ -1614,6 +1615,75 @@ static void test_reconnect_publishes_node_availability_before_gateway_online(voi
     TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.availability[1].payload.c_str());
 }
 
+// Audit 2026-12-07: a reading whose publish failed sat in the queue while a
+// newer reading for the same node was published directly; the next flush
+// then sent the older one, and the broker retained seq 11 after seq 12. Home
+// Assistant showed the older reading as current while the node stayed
+// online. While anything is queued, new messages must queue behind it.
+static void test_retained_state_never_moves_backward_after_failed_publish(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    const char* kState = "lora/incoming/kitchen";
+    loRa.push(kKitchenSuccessPayload);  // seq 10: discovery + state
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(0, orchestrator.queuedMessageCount());
+
+    // Seq 11's direct publish fails, and so does its first retry.
+    mqtt.failNextPublishes[kState] = 2;
+    loRa.push(kKitchenSuccessPayloadSeq11);
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(1, orchestrator.queuedMessageCount());
+
+    loRa.push(R"({"id":"kitchen","t":22.7,"h":45.0,"v":4.1,"boot":12,"seq":12,"lb":0,"err":"none"})");
+    orchestrator.tick();  // flush retry of 11 fails, then 12 arrives
+    orchestrator.tick();  // drain
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(0, orchestrator.queuedMessageCount());
+
+    const std::string retained = mqtt.retained[kState];
+    TEST_ASSERT_TRUE_MESSAGE(retained.find("\"seq\":12") != std::string::npos, retained.c_str());
+}
+
+// Same queue-jump, on removal: the empty retained publish that clears a
+// removed node's reading must not overtake a reading still queued for it,
+// or the drain would put the reading back.
+static void test_remove_node_clear_is_not_undone_by_queued_reading(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    FakeStore store("kitchen");
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+
+    const char* kState = "lora/incoming/kitchen";
+    loRa.push(kKitchenSuccessPayload);
+    orchestrator.tick();
+    mqtt.failNextPublishes[kState] = 1;
+    loRa.push(kKitchenSuccessPayloadSeq11);
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(1, orchestrator.queuedMessageCount());
+
+    TEST_ASSERT_TRUE(orchestrator.removeNode("kitchen"));
+    orchestrator.tick();
+    TEST_ASSERT_EQUAL_UINT32(0, orchestrator.queuedMessageCount());
+    TEST_ASSERT_EQUAL_UINT32(0, mqtt.retained.count(kState));
+}
+
 static const char* const kGatewayStatus = "lora/incoming/gateway/status";
 
 // The fake broker keeps retained state only for publishes it accepted, and a
@@ -2022,6 +2092,47 @@ static void test_restart_command_sets_restart_requested_flag(void) {
     mqtt.simulateIncomingMessage("lora/incoming/gateway/command/restart", "PRESS");
 
     TEST_ASSERT_TRUE(orchestrator.restartRequested());
+}
+
+// Audit 2026-12-07: if clearing the retained command fails, the broker may
+// redeliver PRESS on every subscribe, turning one write failure into a
+// reboot loop. Restart only after the clear was written.
+static void test_restart_command_waits_for_successful_clear(void) {
+    FakeWifiRadio wifi;
+    wifi.connected_ = true;
+    FakeLoRa loRa;
+    FakeMqtt mqtt;
+    FakeStore store;
+    FakeDisplay display;
+    FakeClock clock;
+    gateway::GatewayOrchestrator orchestrator(wifi, loRa, mqtt, store, display, clock,
+                                               "LoRaGateway", "lora/incoming");
+    orchestrator.begin();
+    orchestrator.tick();
+
+    const char* kCmd = "lora/incoming/gateway/command/restart";
+    mqtt.failNextPublishes[kCmd] = 1;
+    mqtt.simulateIncomingMessage(kCmd, "PRESS");
+    TEST_ASSERT_FALSE(orchestrator.restartRequested());
+
+    mqtt.simulateIncomingMessage(kCmd, "PRESS");  // operator retries
+    TEST_ASSERT_TRUE(orchestrator.restartRequested());
+}
+
+// Audit 2026-12-07: gateway discovery was marked sent even when a write
+// failed, leaving an entity missing for the session. publishAllRetained()
+// reports whether every message went out, stopping at the first failure.
+static void test_publish_all_retained_reports_failure(void) {
+    FakeMqtt mqtt;
+    mqtt.connected_ = true;
+    std::vector<gateway::MqttMessage> msgs{{"a", "1"}, {"b", "2"}, {"c", "3"}};
+    mqtt.failNextPublishes["b"] = 1;
+    TEST_ASSERT_FALSE(gateway::publishAllRetained(mqtt, msgs));
+    TEST_ASSERT_EQUAL_UINT32(1, mqtt.publishLog.size());  // stopped at "b"
+
+    TEST_ASSERT_TRUE(gateway::publishAllRetained(mqtt, msgs));
+    TEST_ASSERT_EQUAL_UINT32(4, mqtt.publishLog.size());
+    TEST_ASSERT_EQUAL_STRING("3", mqtt.retained["c"].c_str());
 }
 
 static void test_restart_command_ignores_unexpected_payload(void) {
@@ -2608,6 +2719,10 @@ int main(int argc, char** argv) {
     RUN_TEST(test_pending_node_has_no_availability);
     RUN_TEST(test_remove_node_clears_retained_availability);
     RUN_TEST(test_availability_ignores_id_case);
+    RUN_TEST(test_restart_command_waits_for_successful_clear);
+    RUN_TEST(test_publish_all_retained_reports_failure);
+    RUN_TEST(test_retained_state_never_moves_backward_after_failed_publish);
+    RUN_TEST(test_remove_node_clear_is_not_undone_by_queued_reading);
 
     return UNITY_END();
 }
