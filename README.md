@@ -170,6 +170,10 @@ The counters are published with `state_class: total_increasing` and WiFi
 Signal and both memory sensors with `measurement`, so Home Assistant keeps
 long-term statistics for them.
 
+The gateway publishes these every 60 seconds, and also within 5 seconds of
+each received packet (at most once per 5 seconds), so the packet count in Home
+Assistant follows the radio.
+
 ## Resilience
 
 - **Store-and-forward MQTT queue.** If the MQTT broker is unreachable, LoRa
