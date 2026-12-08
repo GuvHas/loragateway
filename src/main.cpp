@@ -34,7 +34,6 @@
 // ==========================================
 //              TIMING CONSTANTS
 // ==========================================
-#define LOGO_DISPLAY_MS        5000
 #define SCREEN_TIMEOUT_MS      30000
 #define MQTT_RECONNECT_MS      5000
 #define WIFI_RECONNECT_MS      10000
@@ -56,7 +55,7 @@
 //              BUFFER SIZES
 // ==========================================
 #define MQTT_BUFFER_SIZE 1024
-#define FIELD_LEN        40
+#define FIELD_LEN        gateway::kConfigFieldLength  // review Q7: was 40
 #define PORT_LEN         6
 #define LORA_MAX_PACKET  255
 
@@ -390,12 +389,14 @@ void ensureNetworkServices() {
 //           HELPER FUNCTIONS
 // ==========================================
 
+// Drawn without waiting: the old 5 s hold ran before LoRa was listening, so
+// packets sent during every reboot and OTA restart were lost (review Q7).
+// The logo stays up until setup() writes its next status screen.
 void present_logo() {
   display.clear();
   display.displayOn();
   display.drawXbm(0,0,112,64,my_bitmap_logo1_modified);
   display.display();
-  delay(LOGO_DISPLAY_MS);
 }
 
 void setup_display() {
@@ -540,10 +541,6 @@ void setup() {
 
   setup_display();
   present_logo();
-
-  display.clear();
-  display.drawString(0, 0, "Booting System...");
-  display.display();
   wakeDisplay(SCREEN_TIMEOUT_MS);
 
   preferences.begin("loraconf", false);

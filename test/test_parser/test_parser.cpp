@@ -661,6 +661,16 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
     }
 }
 
+// Review Q7: the portal's text fields (MQTT server, user, password, base
+// topic, device name) were 40 bytes, so a longer MQTT password or hostname
+// was cut without warning. The buffer holds 63 characters plus the NUL.
+static void test_config_field_length_holds_long_mqtt_credentials(void) {
+    TEST_ASSERT_EQUAL_UINT32(64, kConfigFieldLength);
+    const std::string password(63, 'p');
+    TEST_ASSERT_TRUE(password.size() + 1 <= kConfigFieldLength);
+}
+
+
 // Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
 // watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
 // now retried from loop() every kRadioInitRetryMs.
@@ -1271,6 +1281,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_config_field_length_holds_long_mqtt_credentials);
     RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();

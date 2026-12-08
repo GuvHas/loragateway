@@ -253,6 +253,11 @@ struct GatewayStats {
     int resetReason = 0;
 };
 
+// Size of each text field in the config portal and its Preferences copy
+// (MQTT server, user, password, base topic, device name), NUL included.
+// It was 40, which cut longer MQTT passwords and hostnames silently.
+constexpr size_t kConfigFieldLength = 64;
+
 // How often main.cpp retries a failed LoRa.begin() from loop(). Failing
 // once must not stop setup(): WiFi, MQTT and OTA stay up for diagnosis.
 constexpr uint32_t kRadioInitRetryMs = 30000;
