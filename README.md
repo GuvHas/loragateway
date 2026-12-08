@@ -111,7 +111,8 @@ coding rate 4/5, 8-symbol preamble, sync word 0x12, CRC on (all in
 -->
 
 ### Sensors created (per node)
-Battery
+Battery (volts)
+Battery Level (%, estimated from the voltage on a LiPo discharge curve)
 Humidity
 Low Battery
 Signal
@@ -184,7 +185,7 @@ Assistant follows the radio.
 - **Store-and-forward MQTT queue.** If the MQTT broker is unreachable, LoRa
   readings (and Home Assistant discovery messages) are queued instead of
   dropped, then flushed once the broker is reachable again. The queue is
-  bounded (32 messages); if it fills while still offline, the oldest entry
+  bounded (40 messages); if it fills while still offline, the oldest entry
   is dropped to make room for the newest.
 - **Non-blocking WiFi + MQTT reconnect.** Both connections are retried on
   their own backoff timers without blocking LoRa packet reception, so a

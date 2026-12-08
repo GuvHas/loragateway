@@ -603,6 +603,27 @@ std::string nodeAvailabilityTopic(const std::string& baseTopic, const std::strin
     return baseTopic + "/" + toLower(nodeId) + "/availability";
 }
 
+int lipoBatteryPercent(float volts) {
+    struct Point { float v; int pct; };
+    static const Point kCurve[] = {
+        {3.27f, 0},  {3.61f, 5},  {3.69f, 10}, {3.71f, 15}, {3.73f, 20}, {3.75f, 25}, {3.77f, 30},
+        {3.79f, 35}, {3.80f, 40}, {3.82f, 45}, {3.84f, 50}, {3.85f, 55}, {3.87f, 60}, {3.91f, 65},
+        {3.95f, 70}, {3.98f, 75}, {4.02f, 80}, {4.08f, 85}, {4.11f, 90}, {4.15f, 95}, {4.20f, 100},
+    };
+    const size_t n = sizeof(kCurve) / sizeof(kCurve[0]);
+    if (!(volts > kCurve[0].v)) return 0;  // also NaN
+    if (volts >= kCurve[n - 1].v) return 100;
+    for (size_t i = 1; i < n; ++i) {
+        if (volts <= kCurve[i].v) {
+            const Point& a = kCurve[i - 1];
+            const Point& b = kCurve[i];
+            double pct = a.pct + (b.pct - a.pct) * (static_cast<double>(volts) - a.v) / (b.v - a.v);
+            return static_cast<int>(std::lround(pct));
+        }
+    }
+    return 100;
+}
+
 unsigned long nodeOfflineAfterMs(unsigned long intervalMs, bool lowBattery) {
     const unsigned long kMinute = 60UL * 1000UL;
     const unsigned long criticalAllowance = 2 * kNodeCriticalSleepMs + 5 * kMinute;
@@ -669,6 +690,11 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading, const LinkQual
         doc["h"] = nullptr;
     }
     if (reading.batteryVoltage.has_value()) doc["v"] = *reading.batteryVoltage; else doc["v"] = nullptr;
+    if (reading.batteryVoltage.has_value()) {
+        doc["bat_pct"] = lipoBatteryPercent(*reading.batteryVoltage);
+    } else {
+        doc["bat_pct"] = nullptr;
+    }
     doc["boot"] = reading.bootCount;
     doc["seq"] = reading.seq;
     doc["lb"] = reading.lowBattery ? 1 : 0;
@@ -801,6 +827,11 @@ std::vector<MqttMessage> buildAutoDiscoveryMessages(const std::string& nodeId,
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "v", "Battery",
                                              "{{ value_json.v }}", "V", "voltage", gateway, "", 2, swVersion, displayName,
                                              kMeasurement));
+    // Review O5: percent from the voltage on a LiPo curve, so HA battery
+    // cards and low-battery automations work without a template.
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "bat_pct", "Battery Level",
+                                             "{{ value_json.bat_pct }}", "%", "battery", gateway, "", 0,
+                                             swVersion, displayName, kMeasurement));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "r", "Signal",
                                              "{{ value_json.rssi }}", "dBm", "signal_strength", gateway, "",
                                              -1, swVersion, displayName, kMeasurement));
