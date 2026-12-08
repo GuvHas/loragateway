@@ -431,6 +431,33 @@ static void test_build_auto_discovery_messages_includes_known_sw_version(void) {
     TEST_ASSERT_EQUAL_STRING("a1b2c3d", doc["dev"]["sw"].as<const char*>());
 }
 
+// 2026-12-08: Home Assistant puts the device name in front of an MQTT
+// entity's name, so "GarageTemp Temperature" on device "GarageTemp" showed
+// as "GarageTemp GarageTemp Temperature" (sensor.garagetemp_garagetemp_...).
+// Every discovery config names only the entity; the device carries the name.
+static void test_discovery_entity_names_do_not_repeat_device_name(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<std::vector<MqttMessage>> sets = {
+        buildAutoDiscoveryMessages("GarageTemp", gateway),
+        buildAutoDiscoveryMessages("n-a1b2c3", gateway, "", "Garage"),
+        buildGatewayDiscoveryMessages(gateway),
+        buildGatewayCommandDiscoveryMessages(gateway),
+    };
+    size_t checked = 0;
+    for (const auto& messages : sets) {
+        for (const auto& msg : messages) {
+            StaticJsonDocument<1536> doc;
+            TEST_ASSERT_FALSE(deserializeJson(doc, msg.payload));
+            const std::string name = doc["name"].as<const char*>();
+            const std::string device = doc["dev"]["name"].as<const char*>();
+            TEST_ASSERT_FALSE_MESSAGE(name.empty(), msg.topic.c_str());
+            TEST_ASSERT_TRUE_MESSAGE(name.rfind(device, 0) != 0, name.c_str());
+            ++checked;
+        }
+    }
+    TEST_ASSERT_TRUE(checked >= kNodeDiscoveryEntityCount * 2);
+}
+
 // A friendly name replaces the id in the device name and entity names only;
 // topics, unique ids and the device id stay on the node id.
 static void test_build_auto_discovery_messages_uses_display_name(void) {
@@ -439,7 +466,7 @@ static void test_build_auto_discovery_messages_uses_display_name(void) {
 
     StaticJsonDocument<1024> doc;
     TEST_ASSERT_FALSE(deserializeJson(doc, messages[0].payload));
-    TEST_ASSERT_EQUAL_STRING("Garage Temperature", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("Temperature", doc["name"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("Garage", doc["dev"]["name"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("lora_n-a1b2c3_t", doc["uniq_id"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("lora_n-a1b2c3", doc["dev"]["ids"].as<const char*>());
@@ -836,7 +863,7 @@ static void test_discovery_has_observed_session_changes(void) {
     TEST_ASSERT_NOT_NULL(m);
     StaticJsonDocument<1536> doc;
     TEST_ASSERT_FALSE(deserializeJson(doc, m->payload));
-    TEST_ASSERT_EQUAL_STRING("kitchen Observed Session Changes", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("Observed Session Changes", doc["name"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("{{ value_json.sess_chg }}", doc["val_tpl"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("diagnostic", doc["ent_cat"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("total_increasing", doc["stat_cla"].as<const char*>());
@@ -1035,7 +1062,7 @@ static void test_discovery_includes_snr_sensor(void) {
     StaticJsonDocument<1024> doc;
     TEST_ASSERT_FALSE(deserializeJson(doc, snr->payload));
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/lora_kitchen_snr/config", snr->topic.c_str());
-    TEST_ASSERT_EQUAL_STRING("kitchen SNR", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("SNR", doc["name"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("{{ value_json.snr }}", doc["val_tpl"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("dB", doc["unit_of_meas"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("signal_strength", doc["dev_cla"].as<const char*>());
@@ -1079,7 +1106,7 @@ static void test_discovery_includes_packet_loss_sensor(void) {
 
     StaticJsonDocument<1024> doc;
     TEST_ASSERT_FALSE(deserializeJson(doc, loss->payload));
-    TEST_ASSERT_EQUAL_STRING("kitchen Packet Loss", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("Packet Loss", doc["name"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("{{ value_json.loss }}", doc["val_tpl"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("%", doc["unit_of_meas"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("diagnostic", doc["ent_cat"].as<const char*>());
@@ -1232,6 +1259,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_build_auto_discovery_messages_sanitizes_ha_illegal_characters);
     RUN_TEST(test_build_gateway_discovery_messages_sanitizes_ha_illegal_characters);
     RUN_TEST(test_build_auto_discovery_messages_uses_display_name);
+    RUN_TEST(test_discovery_entity_names_do_not_repeat_device_name);
     RUN_TEST(test_build_auto_discovery_messages_fit_longest_display_name);
     RUN_TEST(test_sanitize_node_name);
     RUN_TEST(test_node_discovery_uses_gateway_and_node_availability);

@@ -66,8 +66,9 @@ node can run the same firmware. To give one a readable name, type it in the
 field next to the node under **Approved Devices** on
 `http://<gateway-ip>/devices` and press **Save**.
 
-- The name becomes the device name in Home Assistant and the prefix of its
-  entity names ("Garage Temperature"). An empty name goes back to the id.
+- The name becomes the device name in Home Assistant, which shows it in
+  front of each entity name ("Garage Temperature"). An empty name goes back
+  to the id.
 - MQTT topics, unique ids and the Home Assistant device id stay on the node
   id, so renaming keeps the node's entities and history. Entity ids that
   Home Assistant already created are not renamed.
