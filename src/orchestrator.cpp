@@ -778,6 +778,12 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     }
     if (isDuplicate) return;
     notePresence(reading, sameSession, orderSeq);
+    {
+        NodePresence& p = presenceByNode_[toLowerAscii(reading.id)];
+        p.heard = true;
+        p.lastRssi = packet.rssi;
+        p.lastSnr = packet.snr;
+    }
 
     LinkQuality link;
     link.rssi = packet.rssi;
@@ -887,6 +893,25 @@ void GatewayOrchestrator::setNodeAvailability(const std::string& nodeId, bool on
     NodePresence& p = presenceByNode_[toLowerAscii(nodeId)];
     p.state = online ? Availability::Online : Availability::Offline;
     p.needsSend = true;
+}
+
+std::optional<GatewayOrchestrator::NodeLinkSummary> GatewayOrchestrator::nodeLinkSummary(
+    const std::string& id) const {
+    auto it = presenceByNode_.find(toLowerAscii(id));
+    if (it == presenceByNode_.end() || !it->second.heard) return std::nullopt;
+    const NodePresence& p = it->second;
+    NodeLinkSummary s;
+    s.msSinceLastRx = clock_.millis() - p.lastRxMs;
+    s.rssi = p.lastRssi;
+    s.snr = p.lastSnr;
+    s.online = p.state == Availability::Online;
+    for (const auto& entry : lossByNode_) {
+        if (toLowerAscii(entry.first) == it->first) {
+            s.lossPct = entry.second.lossPercent();
+            break;
+        }
+    }
+    return s;
 }
 
 } // namespace gateway

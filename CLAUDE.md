@@ -246,6 +246,11 @@ to save one byte.
 
 ## Rules that exist because something broke
 
+- **`/devices` actions are POST only and same-origin.** Approve, remove,
+  rename and clear-discovered are registered with `HTTP_POST`, and
+  `acceptDevicesPost()` refuses a browser request whose `Origin` is not the
+  gateway's own (`isSameOriginRequest()`). As GET links, any page opened
+  on the LAN could trigger them with a link or an `<img>`.
 - **Node ids are untrusted.** LoRa has no authentication. Ids go through
   `sanitizeMqttTopicSegment()` before any topic, `haSafeSlug()` before any
   discovery topic or unique id, and `htmlEscape()` / `urlEncodeComponent()`
