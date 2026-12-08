@@ -6,6 +6,7 @@
 
 #include "radio_profile.h"
 #include "payload_parser.h"
+#include "log_level.h"
 
 using namespace gateway;
 
@@ -660,6 +661,24 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
     for (const auto& msg : messages) {
         TEST_ASSERT_TRUE(isHaDiscoveryTopicSafe(msg.topic));
     }
+}
+
+// Review O8: LOG_LEVEL 0 silent, 1 errors, 2 status, 3 every packet
+// (the default, what the gateway printed before).
+static void test_log_levels(void) {
+    TEST_ASSERT_EQUAL_INT(3, LOG_LEVEL);
+    TEST_ASSERT_FALSE(logLevelAllows(0, kLogError));
+    TEST_ASSERT_TRUE(logLevelAllows(1, kLogError));
+    TEST_ASSERT_FALSE(logLevelAllows(1, kLogInfo));
+    TEST_ASSERT_TRUE(logLevelAllows(2, kLogInfo));
+    TEST_ASSERT_FALSE(logLevelAllows(2, kLogDebug));
+    TEST_ASSERT_TRUE(logLevelAllows(3, kLogDebug));
+    // WiFiManager prints its own debug output straight to Serial; it is on
+    // only at the debug level, so 1 and 2 really are quiet (Codex on #54).
+    TEST_ASSERT_FALSE(wifiManagerDebugEnabled(0));
+    TEST_ASSERT_FALSE(wifiManagerDebugEnabled(1));
+    TEST_ASSERT_FALSE(wifiManagerDebugEnabled(2));
+    TEST_ASSERT_TRUE(wifiManagerDebugEnabled(3));
 }
 
 // Review O7: approve, remove, rename and clear are POST only now, and a
@@ -1620,6 +1639,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_log_levels);
     RUN_TEST(test_same_origin_post_check);
     RUN_TEST(test_lipo_battery_percent);
     RUN_TEST(test_state_and_discovery_carry_battery_percent);

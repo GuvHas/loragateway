@@ -212,6 +212,13 @@ Assistant follows the radio.
   form posts that the gateway accepts only from its own page, so a link or
   another website opened on the LAN cannot trigger them.
 
+## Serial logging
+
+Build with `-D LOG_LEVEL=<n>` to make the serial console quieter: 0 prints
+nothing, 1 only errors (radio init failed, OTA error, restart), 2 also WiFi
+and settings status, 3 (the default) also every forwarded packet and
+WiFiManager's own debug output.
+
 ## Architecture
 
 The gateway's LoRa/MQTT/WiFi/allowlist logic is separated from the ESP32
