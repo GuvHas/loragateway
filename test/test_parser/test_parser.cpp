@@ -565,8 +565,8 @@ static void test_build_gateway_discovery_messages_covers_diagnostics(void) {
 
     // wifi, heap, packets_rx, queue_depth, packets_dropped, uptime,
     // rx_ring_drops, then (Q2) wifi_reconnects, wifi_disc_reason,
-    // reset_cause, min_heap.
-    TEST_ASSERT_EQUAL_UINT32(11, messages.size());
+    // reset_cause, min_heap, then (A4) rx_crc_errors.
+    TEST_ASSERT_EQUAL_UINT32(12, messages.size());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_wifi/config", messages[0].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_queue/config", messages[3].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_dropped/config", messages[4].topic.c_str());
@@ -1088,6 +1088,29 @@ static void test_boot_entity_is_named_wake_count(void) {
 }
 
 
+// Review A4: the receive task reads RegIrqFlags itself, so packets that
+// failed the radio's CRC check (interference, collisions, a node at the
+// edge of range) are counted instead of vanishing.
+static void test_gateway_publishes_radio_crc_errors(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    GatewayStats stats;
+    stats.rxCrcErrors = 12;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_EQUAL_UINT32(12, doc["rx_crc_errors"].as<uint32_t>());
+
+    std::vector<MqttMessage> messages = buildGatewayDiscoveryMessages(gateway);
+    const MqttMessage* crc = findDiscovery(messages, "rx_crc_errors");
+    TEST_ASSERT_NOT_NULL(crc);
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, crc->payload));
+    TEST_ASSERT_EQUAL_STRING("Radio CRC Errors", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("{{ value_json.rx_crc_errors }}", doc["val_tpl"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("total_increasing", doc["stat_cla"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("loragateway_rx_crc_errors", doc["uniq_id"].as<const char*>());
+}
+
+
 // Temperature goes to Home Assistant in 0.1 degree steps and humidity in
 // whole percent, whatever precision the node sent (JSON nodes can send more).
 static void test_state_message_rounds_temperature_and_humidity(void) {
@@ -1368,6 +1391,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_gateway_publishes_radio_crc_errors);
     RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();

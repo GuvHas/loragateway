@@ -1,6 +1,7 @@
 #include "hal_esp32.h"
 
 #include <Arduino.h>
+#include <SPI.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 
@@ -48,41 +49,98 @@ void Esp32WifiRadio::hardReset() {
 
 Esp32LoRaReceiver* Esp32LoRaReceiver::instance_ = nullptr;
 
+namespace {
+// SX127x registers and IRQ flag bits (datasheet section 6.4).
+constexpr uint8_t kRegIrqFlags = 0x12;
+constexpr uint8_t kIrqRxDone = 0x40;
+constexpr uint8_t kIrqPayloadCrcError = 0x20;
+// The same SPI settings the LoRa library uses (LORA_DEFAULT_SPI_FREQUENCY).
+const SPISettings kLoRaSpi(8E6, MSBFIRST, SPI_MODE0);
+// Above loop() (priority 1) so a packet is read as soon as it lands, and
+// pinned to the core begin() runs on (loop()'s), so it never runs at the
+// same time as loop()'s own LoRa calls (radio init in serviceRadio()).
+constexpr UBaseType_t kRxTaskPriority = 5;
+constexpr uint32_t kRxTaskStackBytes = 4096;
+}  // namespace
+
 Esp32LoRaReceiver::Esp32LoRaReceiver() {
     instance_ = this;
 }
 
-void Esp32LoRaReceiver::begin() {
-    LoRa.onReceive(&Esp32LoRaReceiver::handleDio0ReceiveTrampoline);
-    LoRa.receive(); // continuous-receive mode: DIO0 now fires on every RX done
+void Esp32LoRaReceiver::begin(int ssPin, int dio0Pin) {
+    ssPin_ = ssPin;
+    if (task_ == nullptr) {
+        xTaskCreatePinnedToCore(&Esp32LoRaReceiver::taskEntry, "lora_rx", kRxTaskStackBytes, this,
+                                kRxTaskPriority, &task_, xPortGetCoreID());
+    }
+    pinMode(dio0Pin, INPUT);
+    attachInterrupt(digitalPinToInterrupt(dio0Pin), &Esp32LoRaReceiver::onDio0Isr, RISING);
+    LoRa.receive(); // continuous receive; DIO0 maps to RxDone
 }
 
-void Esp32LoRaReceiver::handleDio0ReceiveTrampoline(int packetSize) {
-    if (instance_) instance_->onDio0Receive(packetSize);
+void IRAM_ATTR Esp32LoRaReceiver::onDio0Isr() {
+    if (instance_ == nullptr || instance_->task_ == nullptr) return;
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(instance_->task_, &woken);
+    if (woken == pdTRUE) portYIELD_FROM_ISR();
 }
 
-void Esp32LoRaReceiver::onDio0Receive(int packetSize) {
-    if (packetSize <= 0) return;
+void Esp32LoRaReceiver::taskEntry(void* self) {
+    static_cast<Esp32LoRaReceiver*>(self)->taskLoop();
+}
 
-    size_t head = head_.load(std::memory_order_relaxed);
-    size_t tail = tail_.load(std::memory_order_acquire);
-    if (head - tail >= kRingCapacity) {
-        // Consumer (receive(), drained every orchestrator tick()) isn't
-        // keeping up; drop rather than block in an ISR or overrun the ring.
-        droppedByIsr_.fetch_add(1, std::memory_order_relaxed);
-        return;
+void Esp32LoRaReceiver::taskLoop() {
+    for (;;) {
+        // Blocks until DIO0 fires. Several notifications collapse into one;
+        // the radio holds one packet at a time anyway.
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        handleRxDone();
+    }
+}
+
+uint8_t Esp32LoRaReceiver::readIrqFlags() {
+    // RegIrqFlags read without clearing it (the library's parsePacket()
+    // clears it below); the library keeps its register access private.
+    SPI.beginTransaction(kLoRaSpi);
+    digitalWrite(ssPin_, LOW);
+    SPI.transfer(kRegIrqFlags & 0x7F);
+    uint8_t flags = SPI.transfer(0x00);
+    digitalWrite(ssPin_, HIGH);
+    SPI.endTransaction();
+    return flags;
+}
+
+void Esp32LoRaReceiver::handleRxDone() {
+    const uint8_t flags = readIrqFlags();
+    if ((flags & kIrqRxDone) && (flags & kIrqPayloadCrcError)) {
+        crcErrors_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    IsrPacket& slot = ring_[head % kRingCapacity];
-    slot.length = 0;
-    while (LoRa.available() && slot.length < kMaxPacketBytes) {
-        slot.data[slot.length++] = static_cast<uint8_t>(LoRa.read());
+    // parsePacket() clears the IRQ flags and, for a good packet, points the
+    // FIFO at it and returns its length (the radio goes to standby). For a
+    // bad one it returns 0. Either way receive() below puts the radio back
+    // into continuous receive.
+    const int packetSize = LoRa.parsePacket();
+    if (packetSize > 0) {
+        size_t head = head_.load(std::memory_order_relaxed);
+        size_t tail = tail_.load(std::memory_order_acquire);
+        if (head - tail >= kRingCapacity) {
+            // receive() (drained every orchestrator tick()) isn't keeping
+            // up; drop rather than overrun the ring.
+            droppedByIsr_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            RxSlot& slot = ring_[head % kRingCapacity];
+            slot.length = 0;
+            while (LoRa.available() && slot.length < kMaxPacketBytes) {
+                slot.data[slot.length++] = static_cast<uint8_t>(LoRa.read());
+            }
+            slot.rssi = LoRa.packetRssi();
+            slot.snr = LoRa.packetSnr();
+            // Publish the slot to the consumer only after it's fully written.
+            head_.store(head + 1, std::memory_order_release);
+        }
     }
-    slot.rssi = LoRa.packetRssi();
-    slot.snr = LoRa.packetSnr();
-
-    // Publish the slot to the consumer only after it's fully written.
-    head_.store(head + 1, std::memory_order_release);
+    LoRa.receive();
 }
 
 bool Esp32LoRaReceiver::receive(RawPacket& out) {
@@ -91,7 +149,7 @@ bool Esp32LoRaReceiver::receive(RawPacket& out) {
         return false; // ring buffer empty
     }
 
-    const IsrPacket& slot = ring_[tail % kRingCapacity];
+    const RxSlot& slot = ring_[tail % kRingCapacity];
     out.data.assign(reinterpret_cast<const char*>(slot.data), slot.length);
     out.rssi = slot.rssi;
     out.snr = slot.snr;

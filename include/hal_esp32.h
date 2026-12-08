@@ -8,6 +8,8 @@
 // platformio.ini) because it pulls in Arduino/LoRa/PubSubClient/Preferences.
 
 #include <LoRa.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <PubSubClient.h>
 #include <Preferences.h>
 #include "SSD1306.h"
@@ -30,32 +32,37 @@ public:
 };
 
 // Wraps the global `LoRa` singleton (sandeepmistry/LoRa), receiving packets
-// via the SX1276's DIO0 interrupt instead of polling LoRa.parsePacket() from
-// loop(). Polling only checks for a packet once per loop() iteration, so a
-// packet arriving while loop() is stuck in blocking network/socket I/O (e.g.
-// PubSubClient::connect() against an unreachable broker) would simply be
-// missed -- the SX1276's own FIFO doesn't buffer a second packet on top of
-// an undrained one. The interrupt handler drains the FIFO into a small
-// fixed-size ring buffer the moment DIO0 fires, independent of what loop()
-// is doing; receive() (called from GatewayOrchestrator::tick(), see
-// orchestrator.cpp) then just drains that ring buffer.
+// on the SX1276's DIO0 interrupt instead of polling LoRa.parsePacket() from
+// loop(). Polling only checks once per loop() iteration, so a packet that
+// arrived while loop() was stuck in blocking network I/O (e.g.
+// PubSubClient::connect() against an unreachable broker) was missed: the
+// SX1276's FIFO doesn't keep a second packet on top of an undrained one.
+//
+// Review A4: the interrupt itself does no SPI. The library's own
+// onReceive() handler reads the FIFO inside the ISR, and SPI transactions
+// on arduino-esp32 take a FreeRTOS mutex, which is not ISR-safe. Here the
+// DIO0 ISR only notifies a small receive task (higher priority than
+// loop(), same core), which reads the IRQ flags, drains the FIFO into a
+// fixed-size ring buffer and puts the radio back into continuous receive.
+// receive() (called from GatewayOrchestrator::tick()) drains that ring.
 class Esp32LoRaReceiver : public ILoRaReceiver {
 public:
     Esp32LoRaReceiver();
 
-    // Attaches the DIO0 interrupt and puts the radio into continuous-receive
-    // mode. Call once from setup(), after LoRa.begin()/setSpreadingFactor()/
-    // enableCrc() have already configured the radio -- this only changes the
-    // receive strategy, not the radio parameters.
-    void begin();
+    // Starts the receive task, attaches the DIO0 interrupt and puts the
+    // radio into continuous-receive mode. Call once from setup()/loop()
+    // after LoRa.begin() and the radio settings; ssPin is the radio's chip
+    // select (for reading RegIrqFlags), dio0Pin its DIO0 line.
+    void begin(int ssPin, int dio0Pin);
 
     bool receive(RawPacket& out) override;
 
-    // Packets the ISR had to drop because the ring buffer was still full
-    // (receive() wasn't being drained fast enough to keep up with arrivals).
-    // Exposed for diagnostics; stays 0 in normal operation since the buffer
-    // is drained every orchestrator tick().
+    // Packets the receive task had to drop because the ring buffer was
+    // still full (receive() wasn't drained fast enough). Stays 0 in normal
+    // operation, since the buffer is drained every orchestrator tick().
     uint32_t droppedByIsr() const { return droppedByIsr_.load(std::memory_order_relaxed); }
+    // Packets received with a bad payload CRC (dropped by the radio).
+    uint32_t crcErrors() const { return crcErrors_.load(std::memory_order_relaxed); }
 
 private:
     // Sized well above what a single orchestrator tick() could plausibly
@@ -66,37 +73,39 @@ private:
     static constexpr size_t kRingCapacity = 8;
     static constexpr size_t kMaxPacketBytes = 255; // LoRa's max payload size
 
-    struct IsrPacket {
+    struct RxSlot {
         uint8_t data[kMaxPacketBytes];
         size_t length = 0;
         int rssi = 0;
         float snr = 0.0f;
     };
 
-    // Invoked directly from the LoRa library's DIO0 interrupt handler (see
-    // LoRa.onReceive() in begin()). Must stay fast and allocation-free: it
-    // only copies bytes already latched in the SX1276's FIFO into a
-    // fixed-size ring buffer slot via LoRa.available()/read()/packetRssi()
-    // -- no heap allocation, no logging, no blocking.
-    void IRAM_ATTR onDio0Receive(int packetSize);
+    // DIO0 interrupt: wakes the receive task, nothing else. No SPI, no
+    // allocation, no logging.
+    static void IRAM_ATTR onDio0Isr();
+    static void taskEntry(void* self);
+    void taskLoop();
+    // Handles one DIO0 event in task context.
+    void handleRxDone();
+    uint8_t readIrqFlags();
 
-    // LoRa.onReceive() takes a plain function pointer with no user-data
-    // parameter, so it can't bind directly to a non-static member function.
-    // There is exactly one Esp32LoRaReceiver instance in this firmware (see
-    // main.cpp's global objects), so a single static pointer is sufficient.
+    // One receiver per firmware (see main.cpp's globals), so the ISR finds
+    // it through a static pointer.
     static Esp32LoRaReceiver* instance_;
-    static void IRAM_ATTR handleDio0ReceiveTrampoline(int packetSize);
+    TaskHandle_t task_ = nullptr;
+    int ssPin_ = -1;
 
-    IsrPacket ring_[kRingCapacity];
-    // Single-producer (the ISR)/single-consumer (receive(), called from
-    // loop() via GatewayOrchestrator::tick()) index pair: only the ISR ever
-    // writes head_, only receive() ever writes tail_, and each side only
+    RxSlot ring_[kRingCapacity];
+    // Single-producer (the receive task)/single-consumer (receive(), called
+    // from loop() via GatewayOrchestrator::tick()) index pair: only the
+    // task writes head_, only receive() writes tail_, and each side only
     // *reads* the other's index -- so no lock is needed, just the
     // acquire/release ordering used in the .cpp to make sure a slot's data
     // is fully written before its index becomes visible to the other side.
     std::atomic<size_t> head_{0};
     std::atomic<size_t> tail_{0};
     std::atomic<uint32_t> droppedByIsr_{0};
+    std::atomic<uint32_t> crcErrors_{0};
 };
 
 // Wraps a PubSubClient. `configure()` must be called (and re-called after
