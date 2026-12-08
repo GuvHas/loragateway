@@ -438,6 +438,7 @@ void publishGatewayStatus() {
   // like a reboot in Home Assistant.
   stats.uptimeSeconds = static_cast<unsigned long>(esp_timer_get_time() / 1000000LL);
   stats.freeHeapBytes = ESP.getFreeHeap();
+  stats.minFreeHeapBytes = ESP.getMinFreeHeap();
   stats.wifiRssi = WiFi.RSSI();
   stats.packetsReceived = orchestrator.packetsReceived();
   stats.ipAddress = WiFi.localIP().toString().c_str();
