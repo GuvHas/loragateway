@@ -423,8 +423,11 @@ void GatewayOrchestrator::flushQueue() {
 
 void GatewayOrchestrator::enqueueOrPublish(const MqttMessage& msg, bool retain,
                                             const std::string& discoveryNodeId) {
-    // online(), not mqtt_.connected(): see online()'s comment.
-    if (online() && mqtt_.publish(msg.topic, msg.payload, retain)) {
+    // online(), not mqtt_.connected(): see online()'s comment. Never jump
+    // the queue: a newer retained state published ahead of an older queued
+    // one would be overwritten when the queue drains, leaving the broker
+    // holding the older reading.
+    if (outboundQueue_.empty() && online() && mqtt_.publish(msg.topic, msg.payload, retain)) {
         onMessagePublished(discoveryNodeId);
         return;
     }

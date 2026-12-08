@@ -217,6 +217,10 @@ to save one byte.
   republished when the batch completes.
 - **Discovery bookkeeping is RAM only.** After a restart every node is
   rediscovered on its next packet.
+- **Nothing jumps the offline queue.** `enqueueOrPublish()` publishes
+  directly only while the queue is empty. A newer retained reading sent ahead
+  of an older queued one was overwritten when the queue drained, so the
+  broker kept the older reading (seq 12 then 11) while the node looked online.
 - **`tick()` must return in bounded time.** It drains at most 20 packets, and
   the offline queue holds at most 32 messages, dropping the oldest. 32 is
   enough for two nodes first seen during a broker outage (11 messages each).
