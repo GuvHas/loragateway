@@ -11,7 +11,7 @@ namespace gateway {
 
 namespace {
 
-constexpr size_t kSensorJsonCapacity = 512;
+constexpr size_t kSensorJsonCapacity = 768;
 // 700, not 600: the "sw" (firmware version) field on the gateway's own
 // discovery entities' nested "dev" object pushed the previous 600-byte
 // capacity just over the edge, which ArduinoJson handles by silently
@@ -352,7 +352,11 @@ namespace {
 constexpr uint8_t kFlagLowBattery = 0x01;
 constexpr uint8_t kFlagSensorError = 0x02;
 constexpr uint8_t kFlagSwPresent = 0x04;
-constexpr uint8_t kFlagSessionPresent = 0x08;  // v2: 4-byte session id at the end
+constexpr uint8_t kFlagSessionPresent = 0x08;  // v2: 4-byte session id
+constexpr uint8_t kFlagExtension = 0x10;       // extension block after everything else
+constexpr uint8_t kExtResetReason = 0x01;      // u8 esp_reset_reason_t
+constexpr uint8_t kExtMaxInterval = 0x02;      // u8 minutes, at least 1
+constexpr uint8_t kExtFaultCounters = 0x03;    // u8 watchdog, u8 brownout, u8 radio-init fails
 constexpr size_t kSessionBytes = 4;
 constexpr int16_t kNullTemperature = INT16_MIN;   // 0x8000
 constexpr uint16_t kNullHumidity = 0xFFFF;
@@ -398,7 +402,21 @@ ParseResult parseBinarySensorFrame(const uint8_t* data, size_t length) {
             return result;
         }
     }
-    if (length != swEnd + sessionBytes) {
+    const bool hasExt = (flags & kFlagExtension) != 0;
+    const size_t extStart = swEnd + sessionBytes;  // ext_len byte, if hasExt
+    size_t extLen = 0;
+    if (hasExt) {
+        if (length < extStart + 1) {
+            result.error = ParseError::BadFrame;
+            return result;
+        }
+        extLen = data[extStart];
+        if (extLen == 0) {
+            result.error = ParseError::BadFrame;
+            return result;
+        }
+    }
+    if (length != extStart + (hasExt ? 1 + extLen : 0)) {
         result.error = ParseError::BadFrame;
         return result;
     }
@@ -444,6 +462,45 @@ ParseResult parseBinarySensorFrame(const uint8_t* data, size_t length) {
         reading.swVersion = std::string(reinterpret_cast<const char*>(data + fixedEnd + 1), swLen);
     }
     if (hasSession) reading.sessionId = sessionId;
+
+    // Extension entries: type, len, value. Unknown types are skipped, so a
+    // newer node's fields do not break this gateway; a known type with the
+    // wrong length, or an entry running past the block, rejects the frame.
+    if (hasExt) {
+        const uint8_t* e = data + extStart + 1;
+        size_t pos = 0;
+        while (pos < extLen) {
+            if (extLen - pos < 2) {
+                result.error = ParseError::BadFrame;
+                return result;
+            }
+            const uint8_t type = e[pos];
+            const size_t len = e[pos + 1];
+            pos += 2;
+            if (extLen - pos < len) {
+                result.error = ParseError::BadFrame;
+                return result;
+            }
+            const uint8_t* v = e + pos;
+            pos += len;
+            switch (type) {
+                case kExtResetReason:
+                    if (len != 1) { result.error = ParseError::BadFrame; return result; }
+                    reading.resetReason = v[0];
+                    break;
+                case kExtMaxInterval:
+                    if (len != 1 || v[0] == 0) { result.error = ParseError::BadFrame; return result; }
+                    reading.maxIntervalMin = v[0];
+                    break;
+                case kExtFaultCounters:
+                    if (len != 3) { result.error = ParseError::BadFrame; return result; }
+                    reading.faults = NodeFaultCounters{v[0], v[1], v[2]};
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
 
     result.reading = reading;
     return result;
@@ -558,6 +615,27 @@ bool isSameOriginRequest(const std::string& origin, const std::string& host) {
     return o == "http://" + h || o == "https://" + h;
 }
 
+int lipoBatteryPercent(float volts) {
+    struct Point { float v; int pct; };
+    static const Point kCurve[] = {
+        {3.27f, 0},  {3.61f, 5},  {3.69f, 10}, {3.71f, 15}, {3.73f, 20}, {3.75f, 25}, {3.77f, 30},
+        {3.79f, 35}, {3.80f, 40}, {3.82f, 45}, {3.84f, 50}, {3.85f, 55}, {3.87f, 60}, {3.91f, 65},
+        {3.95f, 70}, {3.98f, 75}, {4.02f, 80}, {4.08f, 85}, {4.11f, 90}, {4.15f, 95}, {4.20f, 100},
+    };
+    const size_t n = sizeof(kCurve) / sizeof(kCurve[0]);
+    if (!(volts > kCurve[0].v)) return 0;  // also NaN
+    if (volts >= kCurve[n - 1].v) return 100;
+    for (size_t i = 1; i < n; ++i) {
+        if (volts <= kCurve[i].v) {
+            const Point& a = kCurve[i - 1];
+            const Point& b = kCurve[i];
+            double pct = a.pct + (b.pct - a.pct) * (static_cast<double>(volts) - a.v) / (b.v - a.v);
+            return static_cast<int>(std::lround(pct));
+        }
+    }
+    return 100;
+}
+
 unsigned long nodeOfflineAfterMs(unsigned long intervalMs, bool lowBattery) {
     const unsigned long kMinute = 60UL * 1000UL;
     const unsigned long criticalAllowance = 2 * kNodeCriticalSleepMs + 5 * kMinute;
@@ -624,6 +702,11 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading, const LinkQual
         doc["h"] = nullptr;
     }
     if (reading.batteryVoltage.has_value()) doc["v"] = *reading.batteryVoltage; else doc["v"] = nullptr;
+    if (reading.batteryVoltage.has_value()) {
+        doc["bat_pct"] = lipoBatteryPercent(*reading.batteryVoltage);
+    } else {
+        doc["bat_pct"] = nullptr;
+    }
     doc["boot"] = reading.bootCount;
     doc["seq"] = reading.seq;
     doc["lb"] = reading.lowBattery ? 1 : 0;
@@ -632,6 +715,16 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading, const LinkQual
     if (link.snr.has_value()) doc["snr"] = *link.snr; else doc["snr"] = nullptr;
     if (link.lossPct.has_value()) doc["loss"] = *link.lossPct; else doc["loss"] = nullptr;
     if (link.sessionChanges.has_value()) doc["sess_chg"] = *link.sessionChanges; else doc["sess_chg"] = nullptr;
+    if (link.resetReason.has_value()) doc["rst"] = resetReasonName(*link.resetReason); else doc["rst"] = nullptr;
+    if (link.faults.has_value()) {
+        doc["wdt"] = link.faults->watchdogResets;
+        doc["bo"] = link.faults->brownouts;
+        doc["rif"] = link.faults->radioInitFailures;
+    } else {
+        doc["wdt"] = nullptr;
+        doc["bo"] = nullptr;
+        doc["rif"] = nullptr;
+    }
 
     MqttMessage msg;
     msg.topic = topic;
@@ -746,11 +839,16 @@ std::vector<MqttMessage> buildAutoDiscoveryMessages(const std::string& nodeId,
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "v", "Battery",
                                              "{{ value_json.v }}", "V", "voltage", gateway, "", 2, swVersion, displayName,
                                              kMeasurement));
+    // Review O5: percent from the voltage on a LiPo curve, so HA battery
+    // cards and low-battery automations work without a template.
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "bat_pct", "Battery Level",
+                                             "{{ value_json.bat_pct }}", "%", "battery", gateway, "", 0,
+                                             swVersion, displayName, kMeasurement));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "r", "Signal",
                                              "{{ value_json.rssi }}", "dBm", "signal_strength", gateway, "",
                                              -1, swVersion, displayName, kMeasurement));
-    messages.push_back(buildEntityDiscovery("sensor", nodeId, "boot", "Boot Count",
-                                             "{{ value_json.boot | default(0) }}", "restarts", "",
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "boot", "Wake Count",
+                                             "{{ value_json.boot | default(0) }}", "wakes", "",
                                              gateway, "diagnostic", -1, swVersion, displayName));
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "seq", "Sequence",
                                              "{{ value_json.seq | default(0) }}", "", "",
@@ -774,6 +872,19 @@ std::vector<MqttMessage> buildAutoDiscoveryMessages(const std::string& nodeId,
     messages.push_back(buildEntityDiscovery("sensor", nodeId, "sess_chg", "Observed Session Changes",
                                              "{{ value_json.sess_chg }}", "", "", gateway, "diagnostic",
                                              -1, swVersion, displayName, "total_increasing"));
+    // Node health from the frame extension block (review A2): why the node
+    // last reset, and fault counters that survive its resets but not a
+    // power loss (total_increasing, so HA treats a drop to 0 as a reset).
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "rst", "Last Reset Reason", "{{ value_json.rst }}",
+                                             "", "", gateway, "diagnostic", -1, swVersion, displayName));
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "wdt", "Watchdog Resets", "{{ value_json.wdt }}",
+                                             "", "", gateway, "diagnostic", -1, swVersion, displayName,
+                                             "total_increasing"));
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "bo", "Brownouts", "{{ value_json.bo }}", "", "",
+                                             gateway, "diagnostic", -1, swVersion, displayName, "total_increasing"));
+    messages.push_back(buildEntityDiscovery("sensor", nodeId, "rif", "Radio Init Failures", "{{ value_json.rif }}",
+                                             "", "", gateway, "diagnostic", -1, swVersion, displayName,
+                                             "total_increasing"));
     return messages;
 }
 
@@ -788,13 +899,15 @@ std::vector<MqttMessage> buildGatewayDiscoveryMessages(const GatewayIdentity& ga
 
     auto buildGwSensor = [&](const std::string& suffix, const std::string& nameSuffix,
                               const std::string& valTpl, const std::string& unit,
-                              const std::string& devClass) {
+                              const std::string& devClass, const std::string& stateClass = "") {
         StaticJsonDocument<kDiscoveryJsonCapacity> doc;
         doc["name"] = nameSuffix;  // HA prefixes the device name
         doc["stat_t"] = stateTopic;
         doc["val_tpl"] = valTpl;
-        doc["unit_of_meas"] = unit;
+        // No unit for text sensors: HA would treat them as numeric.
+        if (!unit.empty()) doc["unit_of_meas"] = unit;
         if (!devClass.empty()) doc["dev_cla"] = devClass;
+        if (!stateClass.empty()) doc["stat_cla"] = stateClass;
         doc["uniq_id"] = gwId + "_" + suffix;
         doc["avty_t"] = availTopic;
         doc["ent_cat"] = "diagnostic";
@@ -813,18 +926,34 @@ std::vector<MqttMessage> buildGatewayDiscoveryMessages(const GatewayIdentity& ga
     };
 
     std::vector<MqttMessage> messages;
-    messages.push_back(buildGwSensor("wifi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength"));
-    messages.push_back(buildGwSensor("heap", "Free Memory", "{{ value_json.free_heap }}", "B", ""));
-    messages.push_back(buildGwSensor("pkts", "Packets Received", "{{ value_json.packets_rx }}", "pkts", ""));
+    // Counters are total_increasing: they restart at 0 with the gateway,
+    // which HA's long-term statistics treat as a reset, not a drop.
+    const std::string kMeasurement = "measurement";
+    const std::string kTotal = "total_increasing";
+    messages.push_back(buildGwSensor("wifi", "WiFi Signal", "{{ value_json.wifi_rssi }}", "dBm", "signal_strength",
+                                     kMeasurement));
+    messages.push_back(buildGwSensor("heap", "Free Memory", "{{ value_json.free_heap }}", "B", "", kMeasurement));
+    messages.push_back(buildGwSensor("pkts", "Packets Received", "{{ value_json.packets_rx }}", "pkts", "", kTotal));
     messages.push_back(buildGwSensor("queue", "Queue Depth", "{{ value_json.queue_depth }}", "msgs", ""));
     messages.push_back(
-        buildGwSensor("dropped", "Packets Dropped", "{{ value_json.packets_dropped }}", "msgs", ""));
+        buildGwSensor("dropped", "Packets Dropped", "{{ value_json.packets_dropped }}", "msgs", "", kTotal));
     // uptime_s is already published in every gateway status message (see
     // buildGatewayStatusMessage() below) but had no discovery entity, so it
     // was never visible in Home Assistant despite being on the wire.
     messages.push_back(buildGwSensor("uptime", "Uptime", "{{ value_json.uptime_s }}", "s", "duration"));
     messages.push_back(buildGwSensor("rx_ring_drops", "Radio RX Buffer Drops",
-                                     "{{ value_json.rx_ring_drops }}", "pkts", ""));
+                                     "{{ value_json.rx_ring_drops }}", "pkts", "", kTotal));
+    // Review Q2: in the status JSON before, but only visible as raw MQTT.
+    messages.push_back(buildGwSensor("wifi_reconnects", "WiFi Reconnects",
+                                     "{{ value_json.wifi_reconnects }}", "attempts", "", kTotal));
+    messages.push_back(buildGwSensor("wifi_disc_reason", "WiFi Disconnect Reason",
+                                     "{{ value_json.wifi_disc_reason }}", "", ""));
+    messages.push_back(buildGwSensor("reset_cause", "Last Reset Reason", "{{ value_json.reset_cause }}", "", ""));
+    messages.push_back(buildGwSensor("min_heap", "Min Free Memory", "{{ value_json.min_free_heap }}", "B", "",
+                                     kMeasurement));
+    // Review A4: counted by the receive task from the radio's IRQ flags.
+    messages.push_back(buildGwSensor("rx_crc_errors", "Radio CRC Errors", "{{ value_json.rx_crc_errors }}", "pkts",
+                                     "", kTotal));
     return messages;
 }
 
@@ -866,10 +995,27 @@ std::vector<MqttMessage> buildGatewayCommandDiscoveryMessages(const GatewayIdent
     return messages;
 }
 
+const char* resetReasonName(int reason) {
+    // Indexed by esp_reset_reason_t (ESP-IDF 5).
+    static const char* const kNames[] = {
+        "unknown",      "power_on",  "external", "software", "panic", "int_watchdog",
+        "task_watchdog", "watchdog", "deep_sleep", "brownout", "sdio", "usb",
+        "jtag",         "efuse",     "power_glitch", "cpu_lockup",
+    };
+    if (reason < 0 || reason >= static_cast<int>(sizeof(kNames) / sizeof(kNames[0]))) return "unknown";
+    return kNames[reason];
+}
+
 bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t nowMs) {
     if (ready) return false;
     if (!attempted) return true;
     return static_cast<uint32_t>(nowMs - lastAttemptMs) >= kRadioInitRetryMs;
+}
+
+bool statusPublishDue(uint32_t lastPublishMs, uint32_t nowMs, bool rxSincePublish) {
+    const uint32_t elapsed = nowMs - lastPublishMs;
+    if (elapsed >= kStatusPublishIntervalMs) return true;
+    return rxSincePublish && elapsed >= kStatusAfterRxMinGapMs;
 }
 
 MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const GatewayStats& stats) {
@@ -879,8 +1025,6 @@ MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const Gate
     doc["wifi_rssi"] = stats.wifiRssi;
     doc["packets_rx"] = stats.packetsReceived;
     doc["ip"] = stats.ipAddress;
-    doc["enablecrc"] = true;
-    doc["invertiq"] = false;
     doc["onlyknown"] = stats.onlyKnownNodes;
     doc["queue_depth"] = stats.queueDepth;
     doc["packets_dropped"] = stats.packetsDropped;
@@ -888,7 +1032,10 @@ MqttMessage buildGatewayStatusMessage(const GatewayIdentity& gateway, const Gate
     doc["wifi_disc_reason"] = stats.wifiDisconnectReason;
     doc["radio_ok"] = stats.radioReady;
     doc["rx_ring_drops"] = stats.rxRingDrops;
+    doc["rx_crc_errors"] = stats.rxCrcErrors;
     doc["reset_reason"] = stats.resetReason;
+    doc["reset_cause"] = resetReasonName(stats.resetReason);
+    doc["min_free_heap"] = stats.minFreeHeapBytes;
 
     MqttMessage msg;
     msg.topic = gateway.baseTopic + "/gateway/state";

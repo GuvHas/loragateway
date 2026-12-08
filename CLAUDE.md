@@ -92,7 +92,7 @@ Little-endian. N is the id length.
 | Offset | Size | Field | Encoding |
 | --- | --- | --- | --- |
 | 0 | 1 | Magic and version | `0xC1` |
-| 1 | 1 | Flags | bit 0 `lb`, bit 1 sensor error (`err` `"dht"`), bit 2 `sw` present, bit 3 session id present (v2); bits 4 to 7 reserved, ignored |
+| 1 | 1 | Flags | bit 0 `lb`, bit 1 sensor error (`err` `"dht"`), bit 2 `sw` present, bit 3 session id present (v2), bit 4 extension block present; bits 5 to 7 reserved, ignored |
 | 2 | 1 | N | id length, at least 1 |
 | 3 | N | `id` | ASCII, sanitized like the JSON id |
 | 3+N | 3 | `boot` | uint24 |
@@ -101,7 +101,8 @@ Little-endian. N is the id length.
 | 11+N | 2 | `h` | uint16, 0.1 %; `0xFFFF` is null |
 | 13+N | 1 | `v` | uint8, (mV − 2000) / 10 |
 | 14+N | 1+M | `sw` | only with flag bit 2: length M (at least 1), then ASCII |
-| end | 4 | session id | only with flag bit 3 (v2): uint32, non-zero, after `sw` if present |
+| then | 4 | session id | only with flag bit 3 (v2): uint32, non-zero, after `sw` if present |
+| end | 1+E | extension block | only with flag bit 4: length E (at least 1), then entries; always last |
 
 **v2 session id.** The node draws a non-zero random id once per cold boot
 and keeps it through deep sleep, so a new id means it lost power whatever its
@@ -121,6 +122,27 @@ only:
   bit 3) are dropped as sent before its reflash. Removing and re-approving
   the node on `/devices` clears its sessions: that is the downgrade path for
   a node reflashed back to v1.
+
+**Extension block.** Entries of type (u8), length (u8), value, filling
+exactly E bytes. Unknown types are skipped, so a node can add an entry
+without a gateway change once this parser is deployed; a known type with
+the wrong length, or an entry running past the block, is `BadFrame`.
+Gateways before the block reject any frame with bit 4, so it too ships
+gateway first. Types:
+
+| Type | Len | Meaning |
+| --- | --- | --- |
+| `0x01` | 1 | `esp_reset_reason_t` of the node's last reset |
+| `0x02` | 1 | Longest gap in minutes until the node's next packet (1 to 255); sent on every frame by send-on-change nodes |
+| `0x03` | 3 | Fault counters: watchdog/panic resets, brownouts, radio-init failures (each saturating at 255, kept in the node's RTC_NOINIT memory) |
+
+The gateway keeps the last reset reason and counters per node (RAM, cleared
+by `removeNode()`) and publishes them on every state message as `rst`
+(name from `resetReasonName()`), `wdt`, `bo` and `rif`, null until the node
+first reports them. An announced `0x02` interval replaces the learned one
+for that node's offline timeout (3 x interval + 2 min, still at least the
+critical-sleep allowance while `lb` is set) and stops interval learning;
+the next frame without it switches back.
 
 v2 nodes keep `boot` (the HA wake counter). Its 4 bytes cost one LoRa
 symbol block or none, depending on the frame length.
@@ -151,10 +173,10 @@ gateway and every node in one session.
 | `<base>` | no | Raw bytes of a JSON packet that failed to parse, or lowercase hex of a bad binary frame |
 | `<base>/<node id, lowercased>/availability` | yes | `online` or `offline` for that node, from LoRa receive times (see below) |
 | `<base>/gateway/status` | yes | `online` (published after node availability on each connect) or `offline` (last will). Availability topic for every entity; node entities also need their node's topic (`avty_mode: all`). |
-| `<base>/gateway/state` | yes | Gateway diagnostics JSON, including `rx_ring_drops` (packets lost because the receive ring was full, separate from `packets_dropped`, the MQTT queue evictions), `reset_reason` (`esp_reset_reason()`) and `uptime_s` (64-bit timer, no 49.7-day wrap) |
+| `<base>/gateway/state` | yes | Gateway diagnostics JSON, every 60 s and at most 5 s after a received packet (`statusPublishDue()`, at most one per 5 s), including `rx_ring_drops` (packets lost because the receive ring was full, separate from `packets_dropped`, the MQTT queue evictions), `rx_crc_errors` (packets the radio received with a bad CRC), `reset_reason` (`esp_reset_reason()`, with its name in `reset_cause`), `min_free_heap` and `uptime_s` (64-bit timer, no 49.7-day wrap) |
 | `<base>/gateway/command/restart` | no | `PRESS` restarts the gateway |
 | `homeassistant/status` | (subscribed) | `online` from Home Assistant resends all discovery |
-| `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (11) entities per node |
+| `homeassistant/<component>/lora_<slug>_<suffix>/config` | yes | Node discovery, `kNodeDiscoveryEntityCount` (16) entities per node |
 | `homeassistant/<component>/<gateway slug>_<suffix>/config` | yes | Gateway discovery |
 
 ### Precision in the node state
@@ -180,6 +202,11 @@ to save one byte.
   `null` when the payload has no `seq`. Duplicates do not change it. A gap
   counts as at most 100 lost packets. RAM only, so it also starts over when
   the gateway restarts.
+- `bat_pct` is the battery charge estimated from `v` on a single-cell LiPo
+  curve (`lipoBatteryPercent()`, 4.20 V = 100 %, 3.27 V = 0 %), null when
+  `v` is.
+- `rst`, `wdt`, `bo` and `rif` are the node's last reported reset reason
+  and fault counters (see "Extension block"), null until reported.
 - `sess_chg` is the node's observed v2 session changes (see "v2 session
   id"), `null` for v1 nodes.
 - The node increments `seq` once per wake, after its radio starts, and its
@@ -267,12 +294,17 @@ to save one byte.
   of an older queued one was overwritten when the queue drained, so the
   broker kept the older reading (seq 12 then 11) while the node looked online.
 - **`tick()` must return in bounded time.** It drains at most 20 packets, and
-  the offline queue holds at most 32 messages, dropping the oldest. 32 is
-  enough for two nodes first seen during a broker outage (12 messages each).
-- **LoRa receive runs in the DIO0 interrupt.** That code must be `IRAM_ATTR`,
-  must not allocate and must not log. `LoRa.onReceive()` takes a plain function
-  pointer, hence the static trampoline. PubSubClient's callback is a
-  `std::function` on ESP32 and needs none.
+  the offline queue holds at most 40 messages, dropping the oldest. 40 is
+  enough for two nodes first seen during a broker outage (17 messages each:
+  16 discovery configs and the reading). Adding node entities shrinks that.
+- **No SPI in the DIO0 interrupt** (review A4). The LoRa library's own
+  `onReceive()` reads the FIFO inside the ISR, and SPI transactions on
+  arduino-esp32 take a FreeRTOS mutex, which is not ISR-safe. The
+  `IRAM_ATTR` ISR only notifies the `lora_rx` task (priority 5, pinned to
+  loop()'s core), which reads RegIrqFlags (counting CRC errors as
+  `rx_crc_errors`), calls `LoRa.parsePacket()`, copies the packet into the
+  ring and calls `LoRa.receive()` to return to continuous receive. Do not
+  go back to `LoRa.onReceive()`. The ISR must not allocate, log or touch SPI.
 - **The restart handler clears the retained command first,** and restarts
   only if that write succeeded. A retained `PRESS` would otherwise restart
   the gateway on every reconnect.

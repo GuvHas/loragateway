@@ -239,6 +239,7 @@ bool GatewayOrchestrator::removeNode(const std::string& id) {
     };
     eraseIdAnyCase(lastSeenByNode_);
     eraseIdAnyCase(lossByNode_);
+    eraseIdAnyCase(healthByNode_);
     presenceByNode_.erase(toLowerAscii(id));
     // Forget the node's v2 sessions, so a node reflashed back to v1 is
     // heard again (its v1 packets are dropped while a session is known).
@@ -793,6 +794,11 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     }
     auto sessionIt = sessionByNode_.find(reading.id);
     if (sessionIt != sessionByNode_.end()) link.sessionChanges = sessionIt->second.changes;
+    NodeHealth& health = healthByNode_[reading.id];
+    if (reading.resetReason.has_value()) health.resetReason = *reading.resetReason;
+    if (reading.faults.has_value()) health.faults = *reading.faults;
+    link.resetReason = health.resetReason;
+    link.faults = health.faults;
     MqttMessage stateMsg = buildSensorStateMessage(reading, link, route.topic);
     if (onPacketForwarded_) onPacketForwarded_(stateMsg.topic, stateMsg.payload);
     // Retained, same convention as the gateway's own status message (see
@@ -813,6 +819,10 @@ void GatewayOrchestrator::ingestOnePacket(const RawPacket& packet) {
     display_.showLines(buildForwardedSummary(reading, route.topic));
 }
 
+unsigned long GatewayOrchestrator::effectiveIntervalMs(const NodePresence& p) {
+    return p.announcedIntervalMs != 0 ? p.announcedIntervalMs : p.intervalMs;
+}
+
 void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSession,
                                        uint32_t orderSeq) {
     unsigned long now = clock_.millis();
@@ -822,8 +832,12 @@ void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSe
     // otherwise teach the outage as the interval (6 h silence -> 18 h
     // timeout). The last credible interval is kept instead.
     bool onTime = p.state == Availability::Online &&
-                  now - p.lastRxMs <= nodeOfflineAfterMs(p.intervalMs, p.lowBattery);
-    if (onTime && sameSession && p.hasSeq && orderSeq > p.lastSeq) {
+                  now - p.lastRxMs <= nodeOfflineAfterMs(effectiveIntervalMs(p), p.lowBattery);
+    // A node that announces its interval sends irregularly by design, so
+    // its gaps teach nothing.
+    const bool announcing = reading.maxIntervalMin.has_value();
+    if (!announcing && p.announcedIntervalMs == 0 && onTime && sameSession && p.hasSeq &&
+        orderSeq > p.lastSeq) {
         // Per seq step, so a lost packet in between does not stretch it.
         unsigned long interval = (now - p.lastRxMs) / (orderSeq - p.lastSeq);
         if (interval > 0) p.intervalMs = interval;
@@ -832,6 +846,7 @@ void GatewayOrchestrator::notePresence(const SensorReading& reading, bool sameSe
     p.lastSeq = orderSeq;
     p.hasSeq = reading.hasSeq;
     p.lowBattery = reading.lowBattery;
+    p.announcedIntervalMs = announcing ? static_cast<unsigned long>(*reading.maxIntervalMin) * 60UL * 1000UL : 0;
     if (p.state != Availability::Online) setNodeAvailability(reading.id, true);
 }
 
@@ -846,7 +861,7 @@ void GatewayOrchestrator::markExpiredNodes() {
     for (auto& entry : presenceByNode_) {
         NodePresence& p = entry.second;
         if (p.state != Availability::Offline &&
-            now - p.lastRxMs > nodeOfflineAfterMs(p.intervalMs, p.lowBattery)) {
+            now - p.lastRxMs > nodeOfflineAfterMs(effectiveIntervalMs(p), p.lowBattery)) {
             setNodeAvailability(entry.first, false);
         }
     }

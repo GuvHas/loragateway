@@ -379,7 +379,7 @@ static void test_build_sensor_state_message_preserves_null_readings(void) {
     MqttMessage msg = buildSensorStateMessage(parsed.reading, LinkQuality{-72}, "lora/incoming/node_name");
     TEST_ASSERT_EQUAL_STRING("lora/incoming/node_name", msg.topic.c_str());
 
-    StaticJsonDocument<512> doc;
+    StaticJsonDocument<1024> doc;
     DeserializationError err = deserializeJson(doc, msg.payload);
     TEST_ASSERT_FALSE(err);
     TEST_ASSERT_TRUE(doc["t"].isNull());
@@ -394,7 +394,7 @@ static void test_build_auto_discovery_messages_covers_all_entities(void) {
     std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("Kitchen", gateway);
 
     TEST_ASSERT_EQUAL_UINT32(kNodeDiscoveryEntityCount, messages.size());
-    TEST_ASSERT_EQUAL_UINT32(11, kNodeDiscoveryEntityCount);
+    TEST_ASSERT_EQUAL_UINT32(16, kNodeDiscoveryEntityCount);
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/lora_kitchen_t/config", messages[0].topic.c_str());
 
     // Deserializing (rather than just measuring) a document needs more pool
@@ -564,8 +564,9 @@ static void test_build_gateway_discovery_messages_covers_diagnostics(void) {
     std::vector<MqttMessage> messages = buildGatewayDiscoveryMessages(gateway);
 
     // wifi, heap, packets_rx, queue_depth, packets_dropped, uptime,
-    // rx_ring_drops.
-    TEST_ASSERT_EQUAL_UINT32(7, messages.size());
+    // rx_ring_drops, then (Q2) wifi_reconnects, wifi_disc_reason,
+    // reset_cause, min_heap, then (A4) rx_crc_errors.
+    TEST_ASSERT_EQUAL_UINT32(12, messages.size());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_wifi/config", messages[0].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_queue/config", messages[3].topic.c_str());
     TEST_ASSERT_EQUAL_STRING("homeassistant/sensor/loragateway_dropped/config", messages[4].topic.c_str());
@@ -675,10 +676,38 @@ static void test_same_origin_post_check(void) {
     TEST_ASSERT_FALSE(isSameOriginRequest("http://192.168.2.96", ""));
 }
 
+// Review Q7: the portal's text fields (MQTT server, user, password, base
+// topic, device name) were 40 bytes, so a longer MQTT password or hostname
+// was cut without warning. The buffer holds 63 characters plus the NUL.
+static void test_config_field_length_holds_long_mqtt_credentials(void) {
+    TEST_ASSERT_EQUAL_UINT32(64, kConfigFieldLength);
+    const std::string password(63, 'p');
+    TEST_ASSERT_TRUE(password.size() + 1 <= kConfigFieldLength);
+}
+
 
 // Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
 // watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
 // now retried from loop() every kRadioInitRetryMs.
+static void test_status_publish_due(void) {
+    const uint32_t P = kStatusPublishIntervalMs;
+    const uint32_t G = kStatusAfterRxMinGapMs;
+    TEST_ASSERT_EQUAL_UINT32(60000, P);
+    TEST_ASSERT_EQUAL_UINT32(5000, G);
+    // No RX: only the regular interval.
+    TEST_ASSERT_FALSE(statusPublishDue(1000, 1000 + P - 1, false));
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + P, false));
+    // RX soon after the last publish waits for the minimum gap...
+    TEST_ASSERT_FALSE(statusPublishDue(1000, 1000 + G - 1, true));
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + G, true));
+    // ...and goes out at once when the last publish is older than that.
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + 30000, true));
+    // millis() wrap
+    TEST_ASSERT_TRUE(statusPublishDue(0xFFFFFFF0u, G, true));
+    TEST_ASSERT_FALSE(statusPublishDue(0xFFFFFFF0u, 5, true));
+    TEST_ASSERT_FALSE(statusPublishDue(0xFFFFFFF0u, G, false));
+}
+
 static void test_radio_init_due(void) {
     const uint32_t r = kRadioInitRetryMs;
     TEST_ASSERT_TRUE(radioInitDue(false, false, 0, 0));          // first attempt
@@ -738,6 +767,7 @@ static void test_build_gateway_status_message(void) {
     // esp_reset_reason_t of this boot (6 = task watchdog).
     TEST_ASSERT_EQUAL_INT(6, doc["reset_reason"].as<int>());
 }
+
 
 // ---------------------------------------------------------------------
 // Binary sensor frame, version 1 (see CLAUDE.md "Binary frame v1").
@@ -857,7 +887,7 @@ static void test_state_message_session_changes(void) {
     SensorReading r;
     r.id = "n";
     LinkQuality link;
-    StaticJsonDocument<512> doc;
+    StaticJsonDocument<1024> doc;
     TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
     TEST_ASSERT_TRUE(doc.containsKey("sess_chg"));
     TEST_ASSERT_TRUE(doc["sess_chg"].isNull());  // v1 node: unknown
@@ -952,11 +982,11 @@ static void test_binary_zero_length_id_rejected(void) {
 }
 
 static void test_binary_unknown_flag_bits_ignored(void) {
-    // Bits 4-7 are reserved: a newer node may set them, and this gateway
+    // Bits 5-7 are reserved: a newer node may set them, and this gateway
     // must still publish the fields it understands. (Bit 3 is the v2
-    // session id, see test_binary_v2_session_id_decodes.)
+    // session id, bit 4 the extension block.)
     std::string frame = fromHex(kVectorHealthy);
-    frame[1] = static_cast<char>(0xF0);
+    frame[1] = static_cast<char>(0xE0);
     ParseResult result = parseSensorPacket(frame);
     TEST_ASSERT_TRUE(result.ok());
     TEST_ASSERT_FALSE(result.reading.lowBattery);
@@ -978,7 +1008,7 @@ static void test_state_message_carries_snr_and_loss(void) {
 
     MqttMessage msg = buildSensorStateMessage(parsed.reading, LinkQuality{-91, 7.25f, 12.5f}, "t");
 
-    StaticJsonDocument<512> doc;
+    StaticJsonDocument<1024> doc;
     TEST_ASSERT_FALSE(deserializeJson(doc, msg.payload));
     TEST_ASSERT_EQUAL_INT(-91, doc["rssi"].as<int>());
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 7.25f, doc["snr"].as<float>());
@@ -991,7 +1021,7 @@ static void test_state_message_unknown_snr_and_loss_are_null(void) {
 
     MqttMessage msg = buildSensorStateMessage(parsed.reading, LinkQuality{-91}, "t");
 
-    StaticJsonDocument<512> doc;
+    StaticJsonDocument<1024> doc;
     TEST_ASSERT_FALSE(deserializeJson(doc, msg.payload));
     TEST_ASSERT_TRUE(doc.containsKey("snr"));
     TEST_ASSERT_TRUE(doc["snr"].isNull());
@@ -1009,6 +1039,306 @@ static const MqttMessage* findDiscovery(const std::vector<MqttMessage>& msgs, co
     }
     return nullptr;
 }
+
+// Review Q2 (2026-12): metrics the gateway already measures become HA
+// entities, the two constant status fields go, and counters get a
+// state_class so HA keeps long-term statistics for them.
+static void test_gateway_discovery_publishes_q2_diagnostics(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildGatewayDiscoveryMessages(gateway);
+
+    struct Expect { const char* suffix; const char* tpl; const char* stateClass; };
+    const Expect expected[] = {
+        {"wifi_reconnects", "{{ value_json.wifi_reconnects }}", "total_increasing"},
+        {"wifi_disc_reason", "{{ value_json.wifi_disc_reason }}", ""},
+        {"reset_cause", "{{ value_json.reset_cause }}", ""},
+        {"min_heap", "{{ value_json.min_free_heap }}", "measurement"},
+        {"heap", "{{ value_json.free_heap }}", "measurement"},
+        {"wifi", "{{ value_json.wifi_rssi }}", "measurement"},
+        {"pkts", "{{ value_json.packets_rx }}", "total_increasing"},
+        {"dropped", "{{ value_json.packets_dropped }}", "total_increasing"},
+        {"rx_ring_drops", "{{ value_json.rx_ring_drops }}", "total_increasing"},
+    };
+    for (const auto& e : expected) {
+        const MqttMessage* msg = findDiscovery(messages, e.suffix);
+        TEST_ASSERT_NOT_NULL_MESSAGE(msg, e.suffix);
+        StaticJsonDocument<1024> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, msg->payload));
+        TEST_ASSERT_EQUAL_STRING(e.tpl, doc["val_tpl"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING((std::string("loragateway_") + e.suffix).c_str(),
+                                 doc["uniq_id"].as<const char*>());
+        if (e.stateClass[0] == '\0') {
+            TEST_ASSERT_FALSE_MESSAGE(doc.containsKey("stat_cla"), e.suffix);
+        } else {
+            TEST_ASSERT_EQUAL_STRING_MESSAGE(e.stateClass, doc["stat_cla"].as<const char*>(), e.suffix);
+        }
+        // Text sensors must not carry a unit, or HA treats them as numeric.
+        if (std::string(e.suffix) == "reset_cause" || std::string(e.suffix) == "wifi_disc_reason") {
+            TEST_ASSERT_FALSE_MESSAGE(doc.containsKey("unit_of_meas"), e.suffix);
+        }
+    }
+}
+
+static void test_status_message_drops_constants_and_adds_q2_fields(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    GatewayStats stats;
+    stats.minFreeHeapBytes = 98765;
+    stats.resetReason = 9;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_FALSE(doc.containsKey("enablecrc"));
+    TEST_ASSERT_FALSE(doc.containsKey("invertiq"));
+    TEST_ASSERT_EQUAL_UINT32(98765, doc["min_free_heap"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_INT(9, doc["reset_reason"].as<int>());
+    TEST_ASSERT_EQUAL_STRING("brownout", doc["reset_cause"].as<const char*>());
+}
+
+static void test_reset_reason_names(void) {
+    // esp_reset_reason_t values from ESP-IDF 5.
+    TEST_ASSERT_EQUAL_STRING("unknown", resetReasonName(0));
+    TEST_ASSERT_EQUAL_STRING("power_on", resetReasonName(1));
+    TEST_ASSERT_EQUAL_STRING("external", resetReasonName(2));
+    TEST_ASSERT_EQUAL_STRING("software", resetReasonName(3));
+    TEST_ASSERT_EQUAL_STRING("panic", resetReasonName(4));
+    TEST_ASSERT_EQUAL_STRING("int_watchdog", resetReasonName(5));
+    TEST_ASSERT_EQUAL_STRING("task_watchdog", resetReasonName(6));
+    TEST_ASSERT_EQUAL_STRING("watchdog", resetReasonName(7));
+    TEST_ASSERT_EQUAL_STRING("deep_sleep", resetReasonName(8));
+    TEST_ASSERT_EQUAL_STRING("brownout", resetReasonName(9));
+    TEST_ASSERT_EQUAL_STRING("sdio", resetReasonName(10));
+    TEST_ASSERT_EQUAL_STRING("usb", resetReasonName(11));
+    TEST_ASSERT_EQUAL_STRING("jtag", resetReasonName(12));
+    TEST_ASSERT_EQUAL_STRING("efuse", resetReasonName(13));
+    TEST_ASSERT_EQUAL_STRING("power_glitch", resetReasonName(14));
+    TEST_ASSERT_EQUAL_STRING("cpu_lockup", resetReasonName(15));
+    TEST_ASSERT_EQUAL_STRING("unknown", resetReasonName(99));
+    TEST_ASSERT_EQUAL_STRING("unknown", resetReasonName(-1));
+}
+
+// "Boot Count" counts wakes (loratemp bumps it on every deep-sleep wake),
+// not restarts. Only the name and unit change: the uniq_id stays, so HA
+// keeps the entity and its history.
+static void test_boot_entity_is_named_wake_count(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("kitchen", gateway);
+    const MqttMessage* boot = findDiscovery(messages, "boot");
+    TEST_ASSERT_NOT_NULL(boot);
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, boot->payload));
+    TEST_ASSERT_EQUAL_STRING("Wake Count", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("wakes", doc["unit_of_meas"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("lora_kitchen_boot", doc["uniq_id"].as<const char*>());
+}
+
+
+// Review A4: the receive task reads RegIrqFlags itself, so packets that
+// failed the radio's CRC check (interference, collisions, a node at the
+// edge of range) are counted instead of vanishing.
+static void test_gateway_publishes_radio_crc_errors(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    GatewayStats stats;
+    stats.rxCrcErrors = 12;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildGatewayStatusMessage(gateway, stats).payload));
+    TEST_ASSERT_EQUAL_UINT32(12, doc["rx_crc_errors"].as<uint32_t>());
+
+    std::vector<MqttMessage> messages = buildGatewayDiscoveryMessages(gateway);
+    const MqttMessage* crc = findDiscovery(messages, "rx_crc_errors");
+    TEST_ASSERT_NOT_NULL(crc);
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, crc->payload));
+    TEST_ASSERT_EQUAL_STRING("Radio CRC Errors", doc["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("{{ value_json.rx_crc_errors }}", doc["val_tpl"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("total_increasing", doc["stat_cla"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("loragateway_rx_crc_errors", doc["uniq_id"].as<const char*>());
+}
+
+
+// ---------------------------------------------------------------------
+// Extension block (flag bit 4, review A2/O1): after the session id,
+// ext_len (u8) then entries of type (u8), len (u8), value. Golden vectors
+// for loratemp: kVectorHealthyV2 plus
+//   0x01 reset reason 9 (brownout)
+//   0x03 fault counters: 2 watchdog/panic resets, 1 brownout, 0 radio-init fails
+//   0x02 max report interval 30 min
+// ---------------------------------------------------------------------
+static const char* kVectorHealthyExt =
+    "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 0B 010109 0303020100 02011E";
+static const char* kVectorHealthyIntervalOnly =
+    "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 03 02011E";
+
+static void test_binary_extension_block_decodes(void) {
+    ParseResult r = parseSensorPacket(fromHex(kVectorHealthyExt));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ParseError::None), static_cast<int>(r.error));
+    TEST_ASSERT_EQUAL_HEX32(0x12345678, *r.reading.sessionId);
+    TEST_ASSERT_TRUE(r.reading.resetReason.has_value());
+    TEST_ASSERT_EQUAL_UINT8(9, *r.reading.resetReason);
+    TEST_ASSERT_TRUE(r.reading.faults.has_value());
+    TEST_ASSERT_EQUAL_UINT8(2, r.reading.faults->watchdogResets);
+    TEST_ASSERT_EQUAL_UINT8(1, r.reading.faults->brownouts);
+    TEST_ASSERT_EQUAL_UINT8(0, r.reading.faults->radioInitFailures);
+    TEST_ASSERT_TRUE(r.reading.maxIntervalMin.has_value());
+    TEST_ASSERT_EQUAL_UINT8(30, *r.reading.maxIntervalMin);
+    TEST_ASSERT_EQUAL_FLOAT(21.5f, *r.reading.temperatureC);
+
+    ParseResult only = parseSensorPacket(fromHex(kVectorHealthyIntervalOnly));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ParseError::None), static_cast<int>(only.error));
+    TEST_ASSERT_FALSE(only.reading.resetReason.has_value());
+    TEST_ASSERT_FALSE(only.reading.faults.has_value());
+    TEST_ASSERT_EQUAL_UINT8(30, *only.reading.maxIntervalMin);
+
+    // Without bit 4 nothing is set.
+    ParseResult v2 = parseSensorPacket(fromHex(kVectorHealthyV2));
+    TEST_ASSERT_FALSE(v2.reading.resetReason.has_value());
+    TEST_ASSERT_FALSE(v2.reading.faults.has_value());
+    TEST_ASSERT_FALSE(v2.reading.maxIntervalMin.has_value());
+
+    // An extension block works without a session id and with sw.
+    ParseResult v1sw = parseSensorPacket(fromHex(
+        "C1 17 0C 546F6F6C726F6F6D54656D70 010000 010000 0080 FFFF 7D 07 34396135323163 03 010101"));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ParseError::None), static_cast<int>(v1sw.error));
+    TEST_ASSERT_EQUAL_STRING("49a521c", v1sw.reading.swVersion->c_str());
+    TEST_ASSERT_EQUAL_UINT8(1, *v1sw.reading.resetReason);
+}
+
+static void test_binary_extension_unknown_types_are_skipped(void) {
+    ParseResult r = parseSensorPacket(fromHex(
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 08 7F03AABBCC 010104"));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ParseError::None), static_cast<int>(r.error));
+    TEST_ASSERT_EQUAL_UINT8(4, *r.reading.resetReason);
+    // Zero-length unknown entry is fine too.
+    ParseResult z = parseSensorPacket(fromHex(
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 02 7E00"));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ParseError::None), static_cast<int>(z.error));
+}
+
+static void test_binary_extension_malformed_is_rejected(void) {
+    const char* bad[] = {
+        // ext_len says 4, 3 bytes follow
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 04 010109",
+        // ext_len says 3, 4 bytes follow
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 03 01010900",
+        // entry length runs past the block
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 03 010209",
+        // half an entry header left over
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 04 01010901",
+        // empty block
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 00",
+        // bit 4 but no ext_len byte at all
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412",
+        // known type with the wrong length
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 04 01020900",
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 04 03020201",
+        // max interval 0 makes no sense
+        "C1 18 0A 47617261676554656D70 070000 040000 D700 2802 BE 78563412 03 020100",
+    };
+    for (const char* hex : bad) {
+        TEST_ASSERT_EQUAL_INT_MESSAGE(static_cast<int>(ParseError::BadFrame),
+                                      static_cast<int>(parseSensorPacket(fromHex(hex)).error), hex);
+    }
+}
+
+static void test_state_message_node_health(void) {
+    SensorReading r;
+    r.id = "n";
+    LinkQuality link;
+    StaticJsonDocument<768> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
+    const char* keys[] = {"rst", "wdt", "bo", "rif"};
+    for (const char* k : keys) {
+        TEST_ASSERT_TRUE_MESSAGE(doc.containsKey(k), k);
+        TEST_ASSERT_TRUE_MESSAGE(doc[k].isNull(), k);  // never reported: unknown
+    }
+
+    link.resetReason = 6;
+    link.faults = NodeFaultCounters{3, 1, 7};
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
+    TEST_ASSERT_EQUAL_STRING("task_watchdog", doc["rst"].as<const char*>());
+    TEST_ASSERT_EQUAL_UINT32(3, doc["wdt"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(1, doc["bo"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(7, doc["rif"].as<uint32_t>());
+}
+
+static void test_discovery_has_node_health_entities(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    auto messages = buildAutoDiscoveryMessages("kitchen", gateway);
+    TEST_ASSERT_EQUAL_UINT32(kNodeDiscoveryEntityCount, messages.size());
+    TEST_ASSERT_EQUAL_UINT32(16, kNodeDiscoveryEntityCount);
+    struct Expect { const char* suffix; const char* name; const char* tpl; bool counter; };
+    const Expect expected[] = {
+        {"rst", "Last Reset Reason", "{{ value_json.rst }}", false},
+        {"wdt", "Watchdog Resets", "{{ value_json.wdt }}", true},
+        {"bo", "Brownouts", "{{ value_json.bo }}", true},
+        {"rif", "Radio Init Failures", "{{ value_json.rif }}", true},
+    };
+    for (const auto& e : expected) {
+        const MqttMessage* m = findDiscovery(messages, e.suffix);
+        TEST_ASSERT_NOT_NULL_MESSAGE(m, e.suffix);
+        StaticJsonDocument<1536> doc;
+        TEST_ASSERT_FALSE(deserializeJson(doc, m->payload));
+        TEST_ASSERT_EQUAL_STRING(e.name, doc["name"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING(e.tpl, doc["val_tpl"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING((std::string("lora_kitchen_") + e.suffix).c_str(),
+                                 doc["uniq_id"].as<const char*>());
+        TEST_ASSERT_EQUAL_STRING("diagnostic", doc["ent_cat"].as<const char*>());
+        if (e.counter) {
+            TEST_ASSERT_EQUAL_STRING("total_increasing", doc["stat_cla"].as<const char*>());
+        } else {
+            TEST_ASSERT_FALSE(doc.containsKey("stat_cla"));
+            TEST_ASSERT_FALSE(doc.containsKey("unit_of_meas"));
+        }
+    }
+}
+
+// Review O5: battery percent from the node's voltage, on a single-cell
+// LiPo resting-voltage curve, so HA battery cards and low-battery
+// automations work without a template.
+static void test_lipo_battery_percent(void) {
+    TEST_ASSERT_EQUAL_INT(100, lipoBatteryPercent(4.25f));
+    TEST_ASSERT_EQUAL_INT(100, lipoBatteryPercent(4.20f));
+    TEST_ASSERT_EQUAL_INT(50, lipoBatteryPercent(3.84f));
+    TEST_ASSERT_EQUAL_INT(58, lipoBatteryPercent(3.86f));  // halfway 55..60
+    TEST_ASSERT_EQUAL_INT(0, lipoBatteryPercent(3.27f));
+    TEST_ASSERT_EQUAL_INT(0, lipoBatteryPercent(2.00f));
+    int last = -1;
+    for (int mv = 3000; mv <= 4300; mv += 10) {
+        int pct = lipoBatteryPercent(mv / 1000.0f);
+        TEST_ASSERT_TRUE(pct >= last);  // never goes down as voltage rises
+        TEST_ASSERT_TRUE(pct >= 0 && pct <= 100);
+        last = pct;
+    }
+}
+
+static void test_state_and_discovery_carry_battery_percent(void) {
+    SensorReading r;
+    r.id = "n";
+    LinkQuality link;
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
+    TEST_ASSERT_TRUE(doc.containsKey("bat_pct"));
+    TEST_ASSERT_TRUE(doc["bat_pct"].isNull());  // no voltage, no percent
+    r.batteryVoltage = 3.84f;
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, buildSensorStateMessage(r, link, "t").payload));
+    TEST_ASSERT_EQUAL_INT(50, doc["bat_pct"].as<int>());
+
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    auto messages = buildAutoDiscoveryMessages("kitchen", gateway);
+    const MqttMessage* m = findDiscovery(messages, "bat_pct");
+    TEST_ASSERT_NOT_NULL(m);
+    StaticJsonDocument<1536> d;
+    TEST_ASSERT_FALSE(deserializeJson(d, m->payload));
+    TEST_ASSERT_EQUAL_STRING("Battery Level", d["name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("{{ value_json.bat_pct }}", d["val_tpl"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("%", d["unit_of_meas"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("battery", d["dev_cla"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("measurement", d["stat_cla"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("lora_kitchen_bat_pct", d["uniq_id"].as<const char*>());
+    // The existing voltage entity keeps its id.
+    TEST_ASSERT_NOT_NULL(findDiscovery(messages, "v"));
+}
+
 
 // Temperature goes to Home Assistant in 0.1 degree steps and humidity in
 // whole percent, whatever precision the node sent (JSON nodes can send more).
@@ -1281,12 +1611,26 @@ int main(int argc, char** argv) {
     RUN_TEST(test_node_offline_after_allows_for_missed_reports_and_critical_sleep);
     RUN_TEST(test_radio_profile_matches_nodes);
     RUN_TEST(test_build_gateway_status_message);
+    RUN_TEST(test_gateway_discovery_publishes_q2_diagnostics);
+    RUN_TEST(test_status_message_drops_constants_and_adds_q2_fields);
+    RUN_TEST(test_reset_reason_names);
+    RUN_TEST(test_boot_entity_is_named_wake_count);
     RUN_TEST(test_binary_v2_session_id_decodes);
     RUN_TEST(test_binary_v2_session_length_and_zero_rejected);
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
     RUN_TEST(test_same_origin_post_check);
+    RUN_TEST(test_lipo_battery_percent);
+    RUN_TEST(test_state_and_discovery_carry_battery_percent);
+    RUN_TEST(test_gateway_publishes_radio_crc_errors);
+    RUN_TEST(test_binary_extension_block_decodes);
+    RUN_TEST(test_binary_extension_unknown_types_are_skipped);
+    RUN_TEST(test_binary_extension_malformed_is_rejected);
+    RUN_TEST(test_state_message_node_health);
+    RUN_TEST(test_discovery_has_node_health_entities);
+    RUN_TEST(test_config_field_length_holds_long_mqtt_credentials);
+    RUN_TEST(test_status_publish_due);
     RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();

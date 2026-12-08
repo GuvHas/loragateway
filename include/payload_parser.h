@@ -34,6 +34,15 @@ std::string sensorErrorToString(SensorError err);
 // Parsed sensor reading
 // ---------------------------------------------------------------------
 
+// Node fault counters from the frame extension block (TLV 0x03). The node
+// keeps them in RTC_NOINIT memory, so they survive watchdog resets and
+// brownouts and start over only on a power loss. Each saturates at 255.
+struct NodeFaultCounters {
+    uint8_t watchdogResets = 0;     // task/interrupt watchdog and panic resets
+    uint8_t brownouts = 0;
+    uint8_t radioInitFailures = 0;  // wakes whose LoRa.begin() failed (nothing sent)
+};
+
 struct SensorReading {
     std::string id; // sanitized: safe to use as an MQTT topic segment
     std::optional<float> temperatureC;
@@ -64,6 +73,14 @@ struct SensorReading {
     // cold boot and keeps through deep sleep. A new id means the node lost
     // power, whatever its counters say. Absent on v1 frames and JSON.
     std::optional<uint32_t> sessionId;
+    // Frame extension block (flag bit 4), each present only when the frame
+    // carried that entry:
+    // esp_reset_reason_t of the node's last reset (TLV 0x01).
+    std::optional<uint8_t> resetReason;
+    // Longest gap in minutes until the node's next packet (TLV 0x02), sent
+    // by nodes that skip unchanged readings (loratemp SEND_ON_CHANGE).
+    std::optional<uint8_t> maxIntervalMin;
+    std::optional<NodeFaultCounters> faults;  // TLV 0x03
 };
 
 enum class ParseError {
@@ -234,6 +251,9 @@ struct GatewayIdentity {
 struct GatewayStats {
     unsigned long uptimeSeconds = 0;
     uint32_t freeHeapBytes = 0;
+    // Lowest free heap since boot (ESP.getMinFreeHeap()): a steadier leak
+    // signal than the current free heap.
+    uint32_t minFreeHeapBytes = 0;
     int32_t wifiRssi = 0;
     unsigned long packetsReceived = 0;
     std::string ipAddress;
@@ -256,10 +276,24 @@ struct GatewayStats {
     // interrupt fired (Esp32LoRaReceiver::droppedByIsr()), separate from
     // packetsDropped (MQTT queue evictions).
     unsigned long rxRingDrops = 0;
+    // Packets the radio received with a bad payload CRC (interference,
+    // collisions, a node at the edge of range), counted by the receive task
+    // from RegIrqFlags (Esp32LoRaReceiver::crcErrors()).
+    unsigned long rxCrcErrors = 0;
     // esp_reset_reason_t of the current boot (e.g. 1 power-on, 6 task
     // watchdog, 9 brownout).
     int resetReason = 0;
 };
+
+// Size of each text field in the config portal and its Preferences copy
+// (MQTT server, user, password, base topic, device name), NUL included.
+// It was 40, which cut longer MQTT passwords and hostnames silently.
+constexpr size_t kConfigFieldLength = 64;
+
+// Name for an esp_reset_reason_t value ("power_on", "task_watchdog",
+// "brownout", ...), "unknown" for anything else. Published as
+// `reset_cause` next to the numeric `reset_reason`.
+const char* resetReasonName(int reason);
 
 // How often main.cpp retries a failed LoRa.begin() from loop(). Failing
 // once must not stop setup(): WiFi, MQTT and OTA stay up for diagnosis.
@@ -269,6 +303,16 @@ constexpr uint32_t kRadioInitRetryMs = 30000;
 // before the first try; `lastAttemptMs`/`nowMs` are millis() values, so the
 // unsigned subtraction survives the 49.7-day wrap.
 bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t nowMs);
+
+// The gateway status (<base>/gateway/state) goes out every
+// kStatusPublishIntervalMs, and also soon after a LoRa packet so HA's
+// "Packets Received" and friends follow the radio: when a packet arrived
+// since the last publish (`rxSincePublish`), it is due once
+// kStatusAfterRxMinGapMs have passed. A burst of packets therefore costs at
+// most one status per gap. millis() values; survives the 49.7-day wrap.
+constexpr uint32_t kStatusPublishIntervalMs = 60000;
+constexpr uint32_t kStatusAfterRxMinGapMs = 5000;
+bool statusPublishDue(uint32_t lastPublishMs, uint32_t nowMs, bool rxSincePublish);
 
 // The gateway's own firmware version, embedded as "sw" in its HA discovery
 // device block (see buildGatewayDiscoveryMessages() and
@@ -288,6 +332,12 @@ bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t n
 constexpr const char* kRestartCommandPayload = "PRESS";
 
 std::string availabilityTopic(const std::string& baseTopic);
+
+// Charge in percent (0 to 100, rounded) for a single-cell LiPo at
+// `volts`, by linear interpolation on a typical resting-voltage curve
+// (4.20 V full, 3.27 V empty). An estimate: voltage under load and cell
+// age shift it by a few percent. Published as "bat_pct" (review O5).
+int lipoBatteryPercent(float volts);
 
 // Per-node availability topic, "<baseTopic>/<lowercased id>/availability":
 // retained "online" or "offline", published by the gateway from when it last
@@ -323,6 +373,10 @@ struct LinkQuality {
     // Session changes observed for a v2 node since this gateway started
     // ("sess_chg"); empty (null) for nodes that never sent a session id.
     std::optional<uint32_t> sessionChanges;
+    // Last node health reported in a frame extension block (see
+    // SensorReading); kept by the gateway between reports, null until then.
+    std::optional<int> resetReason;
+    std::optional<NodeFaultCounters> faults;
 };
 
 // Packet loss for one node over its last kWindow expected packets, from
@@ -352,7 +406,7 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading,
                                      const std::string& topic);
 
 // Number of Home Assistant entities (discovery configs) per sensor node.
-constexpr size_t kNodeDiscoveryEntityCount = 11;
+constexpr size_t kNodeDiscoveryEntityCount = 16;
 
 // Home Assistant MQTT-discovery configs for one sensor node (temperature,
 // humidity, battery voltage, signal, boot count, sequence, low-battery,
