@@ -657,7 +657,8 @@ MqttMessage buildEntityDiscovery(const std::string& component,
     const std::string& shownName = displayName.empty() ? nodeId : displayName;
 
     StaticJsonDocument<kDiscoveryJsonCapacity> doc;
-    doc["name"] = shownName + " " + nameSuffix;
+    // Entity name only: Home Assistant prefixes the device name itself.
+    doc["name"] = nameSuffix;
     doc["stat_t"] = stateTopic;
     doc["val_tpl"] = valTpl;
     if (!unit.empty()) doc["unit_of_meas"] = unit;
@@ -777,7 +778,7 @@ std::vector<MqttMessage> buildGatewayDiscoveryMessages(const GatewayIdentity& ga
                               const std::string& valTpl, const std::string& unit,
                               const std::string& devClass) {
         StaticJsonDocument<kDiscoveryJsonCapacity> doc;
-        doc["name"] = gateway.deviceName + " " + nameSuffix;
+        doc["name"] = nameSuffix;  // HA prefixes the device name
         doc["stat_t"] = stateTopic;
         doc["val_tpl"] = valTpl;
         doc["unit_of_meas"] = unit;
@@ -822,7 +823,7 @@ std::vector<MqttMessage> buildGatewayCommandDiscoveryMessages(const GatewayIdent
     auto buildGwButton = [&](const std::string& suffix, const std::string& nameSuffix,
                               const std::string& cmdTopic, const std::string& devClass) {
         StaticJsonDocument<kDiscoveryJsonCapacity> doc;
-        doc["name"] = gateway.deviceName + " " + nameSuffix;
+        doc["name"] = nameSuffix;  // HA prefixes the device name
         doc["cmd_t"] = cmdTopic;
         doc["payload_press"] = kRestartCommandPayload;
         if (!devClass.empty()) doc["dev_cla"] = devClass;

@@ -981,7 +981,7 @@ static void test_node_name_cleared_goes_back_to_id(void) {
     TEST_ASSERT_EQUAL_STRING("", orchestrator.nodeName("kitchen").c_str());
     TEST_ASSERT_EQUAL_STRING("", store.nodeNamesCsv_.c_str());
     TEST_ASSERT_EQUAL_UINT32(2 * kD + 1, mqtt.published.size());
-    TEST_ASSERT_TRUE(mqtt.published[kD + 1].payload.find("\"name\":\"kitchen Temperature\"") !=
+    TEST_ASSERT_TRUE(mqtt.published[kD + 1].payload.find("\"name\":\"kitchen\"") !=
                      std::string::npos);
 }
 
@@ -1019,7 +1019,7 @@ static void test_node_name_before_first_packet_is_used_by_first_discovery(void) 
     loRa.push(kKitchenSuccessPayload);
     orchestrator.tick();
     TEST_ASSERT_EQUAL_UINT32(kD + 1, mqtt.published.size());
-    TEST_ASSERT_TRUE(mqtt.published[0].payload.find("\"name\":\"Kitchen Temperature\"") !=
+    TEST_ASSERT_TRUE(mqtt.published[0].payload.find("\"name\":\"Kitchen\"") !=
                      std::string::npos);
 }
 

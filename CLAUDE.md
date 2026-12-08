@@ -279,6 +279,11 @@ to save one byte.
   the settings `main.cpp` saves in the same `loraconf` namespace
   (`server`, `port`, `user`, `pass`, `topic`, `devname`). Pick a new key that
   does not collide.
+- **Discovery `name` is the entity name alone** ("Temperature", "Uptime").
+  Home Assistant puts the device name in front itself; sending
+  "GarageTemp Temperature" gave "GarageTemp GarageTemp Temperature" and
+  entity ids like `sensor.garagetemp_garagetemp_temperature`. Entity ids HA
+  already created keep their old form after this change.
 - **A friendly name never replaces the node id as a key.** `setNodeName()`
   changes only the discovery `name` and `dev.name`; topics, `uniq_id` and
   `dev.ids` stay on the id, so a rename keeps the entities in Home
