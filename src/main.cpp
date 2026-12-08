@@ -10,6 +10,9 @@
 #include <ArduinoOTA.h>
 #include <esp_arduino_version.h>
 #include <esp_task_wdt.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <atomic>
 
 #include "hal_esp32.h"
 #include "orchestrator.h"
@@ -147,10 +150,15 @@ bool gatewayDiscoverySent = false;
 
 // ESP-IDF reason code of the last station disconnect, written from the WiFi
 // event task and published in <base>/gateway/state as wifi_disc_reason.
-volatile int lastWifiDisconnectReason = 0;
+// An independent diagnostic value, so relaxed atomic access is enough;
+// volatile alone gives no C++ synchronization across tasks.
+std::atomic<int> lastWifiDisconnectReason{0};
 // ArduinoOTA (and its mDNS) is started on the first WiFi connection rather
 // than in setup(), so OTA by hostname also works after a boot without WiFi.
 bool otaStarted = false;
+// Set once serviceRadio() has brought the LoRa radio up; published as
+// radio_ok in <base>/gateway/state.
+bool radioReady = false;
 
 // Forward declaration: Esp32Display (below) invokes this on every display
 // update so the existing screen-timeout bookkeeping keeps working without
@@ -426,7 +434,9 @@ void publishGatewayStatus() {
   if (!orchestrator.online()) return;
 
   gateway::GatewayStats stats;
-  stats.uptimeSeconds = millis() / 1000;
+  // esp_timer is 64-bit; millis() wraps after 49.7 days, which would look
+  // like a reboot in Home Assistant.
+  stats.uptimeSeconds = static_cast<unsigned long>(esp_timer_get_time() / 1000000LL);
   stats.freeHeapBytes = ESP.getFreeHeap();
   stats.wifiRssi = WiFi.RSSI();
   stats.packetsReceived = orchestrator.packetsReceived();
@@ -435,19 +445,21 @@ void publishGatewayStatus() {
   stats.queueDepth = orchestrator.queuedMessageCount();
   stats.packetsDropped = orchestrator.droppedMessageCount();
   stats.wifiReconnects = orchestrator.wifiReconnectAttempts();
-  stats.wifiDisconnectReason = lastWifiDisconnectReason;
+  stats.wifiDisconnectReason = lastWifiDisconnectReason.load(std::memory_order_relaxed);
+  stats.rxRingDrops = loRaReceiver.droppedByIsr();
+  stats.resetReason = static_cast<int>(esp_reset_reason());
+  stats.radioReady = radioReady;
 
   gateway::MqttMessage msg = gateway::buildGatewayStatusMessage(currentGatewayIdentity(), stats);
   mqttAdapter.publish(msg.topic, msg.payload, true);
 }
 
-void sendGatewayDiscovery() {
-  for (const auto& msg : gateway::buildGatewayDiscoveryMessages(currentGatewayIdentity())) {
-    mqttAdapter.publish(msg.topic, msg.payload, true);
-  }
-  for (const auto& msg : gateway::buildGatewayCommandDiscoveryMessages(currentGatewayIdentity())) {
-    mqttAdapter.publish(msg.topic, msg.payload, true);
-  }
+// True only if every discovery config was written; the caller retries on
+// the next status interval otherwise.
+bool sendGatewayDiscovery() {
+  const auto identity = currentGatewayIdentity();
+  return gateway::publishAllRetained(mqttAdapter, gateway::buildGatewayDiscoveryMessages(identity)) &&
+         gateway::publishAllRetained(mqttAdapter, gateway::buildGatewayCommandDiscoveryMessages(identity));
 }
 
 // Task watchdog: panic (and so reboot) if loop() stops calling
@@ -472,6 +484,50 @@ void setupWatchdog() {
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
 #endif
   esp_task_wdt_add(NULL);
+}
+
+// Brings the LoRa radio up, retrying every kRadioInitRetryMs from loop()
+// while LoRa.begin() fails. It used to `while (1)` in setup(), which starved
+// the task watchdog and rebooted the gateway before WiFi, MQTT diagnostics
+// or OTA were available. SPI.begin() and LoRa.setPins() stay in setup().
+
+void serviceRadio() {
+  static bool attempted = false;
+  static uint32_t lastAttemptMs = 0;
+  const uint32_t now = millis();
+  if (!gateway::radioInitDue(radioReady, attempted, lastAttemptMs, now)) return;
+  attempted = true;
+  lastAttemptMs = now;
+
+  if (!LoRa.begin(kRadioProfile.frequencyHz)) {
+    Serial.println("LoRa init failed; retrying in 30 s");
+    wakeDisplay(SCREEN_TIMEOUT_MS);
+    display.clear();
+    display.drawString(0, 0, "LoRa Hardware Fail!");
+    display.drawString(0, 15, "Retrying in 30 s");
+    display.display();
+    return;
+  }
+  // Every setting applied explicitly rather than left to library defaults,
+  // so the gateway matches the nodes' radio_profile.h exactly.
+  LoRa.setSpreadingFactor(kRadioProfile.spreadingFactor);
+  LoRa.setSignalBandwidth(kRadioProfile.bandwidthHz);
+  LoRa.setCodingRate4(kRadioProfile.codingRateDenominator);
+  LoRa.setPreambleLength(kRadioProfile.preambleSymbols);
+  LoRa.setSyncWord(kRadioProfile.syncWord);
+  if (kRadioProfile.crc) {
+    LoRa.enableCrc();
+  } else {
+    LoRa.disableCrc();
+  }
+
+  // Switches from polling LoRa.parsePacket() (once per loop() iteration) to
+  // an interrupt-driven receive via the SX1276's DIO0 pin, so a packet
+  // arriving while loop() is stuck in blocking MQTT/network I/O still gets
+  // captured instead of missed. See Esp32LoRaReceiver::begin() and its
+  // class comment in hal_esp32.h.
+  loRaReceiver.begin();
+  radioReady = true;
 }
 
 // ==========================================
@@ -513,7 +569,7 @@ void setup() {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
-    lastWifiDisconnectReason = info.wifi_sta_disconnected.reason;
+    lastWifiDisconnectReason.store(info.wifi_sta_disconnected.reason, std::memory_order_relaxed);
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
   custom_mqtt_server.setValue(mqtt_server, FIELD_LEN);
@@ -525,31 +581,9 @@ void setup() {
 
   SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, SS_PIN);
   LoRa.setPins(SS_PIN, RST_PIN, DI0_PIN);
-  if (!LoRa.begin(kRadioProfile.frequencyHz)) {
-    Serial.println("LoRa Failed!");
-    display.drawString(0, 15, "LoRa Hardware Fail!");
-    display.display();
-    while (1) delay(1000);
-  }
-  // Every setting applied explicitly rather than left to library defaults,
-  // so the gateway matches the nodes' radio_profile.h exactly.
-  LoRa.setSpreadingFactor(kRadioProfile.spreadingFactor);
-  LoRa.setSignalBandwidth(kRadioProfile.bandwidthHz);
-  LoRa.setCodingRate4(kRadioProfile.codingRateDenominator);
-  LoRa.setPreambleLength(kRadioProfile.preambleSymbols);
-  LoRa.setSyncWord(kRadioProfile.syncWord);
-  if (kRadioProfile.crc) {
-    LoRa.enableCrc();
-  } else {
-    LoRa.disableCrc();
-  }
-
-  // Switches from polling LoRa.parsePacket() (once per loop() iteration) to
-  // an interrupt-driven receive via the SX1276's DIO0 pin, so a packet
-  // arriving while loop() is stuck in blocking MQTT/network I/O still gets
-  // captured instead of missed. See Esp32LoRaReceiver::begin() and its
-  // class comment in hal_esp32.h.
-  loRaReceiver.begin();
+  // A failed init no longer halts here: setup() continues so WiFi, MQTT
+  // (radio_ok in the status) and OTA come up, and loop() retries.
+  serviceRadio();
 
   wm.setConfigPortalBlocking(false);
   wm.setConnectTimeout(WIFI_CONNECT_TIMEOUT_S);
@@ -641,6 +675,7 @@ void loop() {
   esp_task_wdt_reset();
 
   wm.process();
+  serviceRadio();
   ensureNetworkServices();
   if (otaStarted) ArduinoOTA.handle();
 
@@ -715,8 +750,7 @@ void loop() {
   if (orchestrator.online() && (millis() - lastStatusPublish > STATUS_PUBLISH_MS)) {
     lastStatusPublish = millis();
     if (!gatewayDiscoverySent) {
-      sendGatewayDiscovery();
-      gatewayDiscoverySent = true;
+      gatewayDiscoverySent = sendGatewayDiscovery();
     }
     publishGatewayStatus();
   }
