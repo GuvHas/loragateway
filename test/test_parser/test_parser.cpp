@@ -664,6 +664,25 @@ static void test_build_gateway_discovery_messages_sanitizes_ha_illegal_character
 // Audit 2026-12-07: a failed LoRa.begin() used to hang setup() until the
 // watchdog rebooted the gateway, before WiFi, MQTT or OTA were up. Init is
 // now retried from loop() every kRadioInitRetryMs.
+static void test_status_publish_due(void) {
+    const uint32_t P = kStatusPublishIntervalMs;
+    const uint32_t G = kStatusAfterRxMinGapMs;
+    TEST_ASSERT_EQUAL_UINT32(60000, P);
+    TEST_ASSERT_EQUAL_UINT32(5000, G);
+    // No RX: only the regular interval.
+    TEST_ASSERT_FALSE(statusPublishDue(1000, 1000 + P - 1, false));
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + P, false));
+    // RX soon after the last publish waits for the minimum gap...
+    TEST_ASSERT_FALSE(statusPublishDue(1000, 1000 + G - 1, true));
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + G, true));
+    // ...and goes out at once when the last publish is older than that.
+    TEST_ASSERT_TRUE(statusPublishDue(1000, 1000 + 30000, true));
+    // millis() wrap
+    TEST_ASSERT_TRUE(statusPublishDue(0xFFFFFFF0u, G, true));
+    TEST_ASSERT_FALSE(statusPublishDue(0xFFFFFFF0u, 5, true));
+    TEST_ASSERT_FALSE(statusPublishDue(0xFFFFFFF0u, G, false));
+}
+
 static void test_radio_init_due(void) {
     const uint32_t r = kRadioInitRetryMs;
     TEST_ASSERT_TRUE(radioInitDue(false, false, 0, 0));          // first attempt
@@ -1271,6 +1290,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_session_changes);
     RUN_TEST(test_discovery_has_observed_session_changes);
     RUN_TEST(test_radio_init_due);
+    RUN_TEST(test_status_publish_due);
     RUN_TEST(test_status_message_reports_radio_state);
 
     return UNITY_END();

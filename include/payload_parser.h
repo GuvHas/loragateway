@@ -262,6 +262,16 @@ constexpr uint32_t kRadioInitRetryMs = 30000;
 // unsigned subtraction survives the 49.7-day wrap.
 bool radioInitDue(bool ready, bool attempted, uint32_t lastAttemptMs, uint32_t nowMs);
 
+// The gateway status (<base>/gateway/state) goes out every
+// kStatusPublishIntervalMs, and also soon after a LoRa packet so HA's
+// "Packets Received" and friends follow the radio: when a packet arrived
+// since the last publish (`rxSincePublish`), it is due once
+// kStatusAfterRxMinGapMs have passed. A burst of packets therefore costs at
+// most one status per gap. millis() values; survives the 49.7-day wrap.
+constexpr uint32_t kStatusPublishIntervalMs = 60000;
+constexpr uint32_t kStatusAfterRxMinGapMs = 5000;
+bool statusPublishDue(uint32_t lastPublishMs, uint32_t nowMs, bool rxSincePublish);
+
 // The gateway's own firmware version, embedded as "sw" in its HA discovery
 // device block (see buildGatewayDiscoveryMessages() and
 // buildGatewayCommandDiscoveryMessages() in payload_parser.cpp), is the
