@@ -3025,8 +3025,130 @@ static void test_home_assistant_offline_is_ignored(void) {
     TEST_ASSERT_EQUAL_UINT32(1, mqtt.published.size()); // state only
 }
 
+// ---------------------------------------------------------------------
+// Review A2/O1: node health and announced report interval from the frame
+// extension block (flag bit 4).
+// ---------------------------------------------------------------------
+
+// v2 binary frame from "kitchen" (session 0x01020304), boot 7, with an
+// optional extension block (`ext` is the raw block: ext_len + entries).
+static std::string kitchenFrame(uint32_t seq, const std::string& ext = "") {
+    std::string f;
+    f.push_back(static_cast<char>(0xC1));
+    f.push_back(static_cast<char>(ext.empty() ? 0x08 : 0x18));
+    f.push_back(7);
+    f += "kitchen";
+    const uint32_t boot = 7;
+    for (int i = 0; i < 3; i++) f.push_back(static_cast<char>((boot >> (8 * i)) & 0xFF));
+    for (int i = 0; i < 3; i++) f.push_back(static_cast<char>((seq >> (8 * i)) & 0xFF));
+    f += std::string("\xD7\x00\x28\x02\xBE", 5);  // t 21.5, h 55.2, v 3.90
+    f += std::string("\x04\x03\x02\x01", 4);
+    f += ext;
+    return f;
+}
+
+static std::string lastKitchenState(const FakeMqtt& mqtt) {
+    for (auto it = mqtt.published.rbegin(); it != mqtt.published.rend(); ++it) {
+        if (it->topic == "lora/incoming/kitchen") return it->payload;
+    }
+    return "";
+}
+
+static void test_node_health_is_published_and_kept_between_reports(void) {
+    AvailRig rig;
+    rig.loRa.push(kitchenFrame(10));
+    rig.orchestrator.tick();
+    StaticJsonDocument<768> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, lastKitchenState(rig.mqtt)));
+    TEST_ASSERT_TRUE(doc["rst"].isNull());
+    TEST_ASSERT_TRUE(doc["wdt"].isNull());
+
+    // Reset reason 9 (brownout), counters 2 / 1 / 0.
+    rig.loRa.push(kitchenFrame(11, std::string("\x08\x01\x01\x09\x03\x03\x02\x01\x00", 9)));
+    rig.orchestrator.tick();
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, lastKitchenState(rig.mqtt)));
+    TEST_ASSERT_EQUAL_STRING("brownout", doc["rst"].as<const char*>());
+    TEST_ASSERT_EQUAL_UINT32(2, doc["wdt"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(1, doc["bo"].as<uint32_t>());
+    TEST_ASSERT_EQUAL_UINT32(0, doc["rif"].as<uint32_t>());
+
+    // The node reports them only now and then; packets without them keep
+    // the last values instead of blanking them in HA.
+    rig.loRa.push(kitchenFrame(12));
+    rig.orchestrator.tick();
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, lastKitchenState(rig.mqtt)));
+    TEST_ASSERT_EQUAL_STRING("brownout", doc["rst"].as<const char*>());
+    TEST_ASSERT_EQUAL_UINT32(2, doc["wdt"].as<uint32_t>());
+}
+
+static void test_remove_node_forgets_node_health(void) {
+    AvailRig rig;
+    rig.loRa.push(kitchenFrame(10, std::string("\x03\x01\x01\x09", 4)));
+    rig.orchestrator.tick();
+    rig.orchestrator.removeNode("kitchen");
+    rig.orchestrator.approveNode("kitchen");
+    rig.loRa.push(kitchenFrame(11));
+    rig.orchestrator.tick();
+    StaticJsonDocument<768> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, lastKitchenState(rig.mqtt)));
+    TEST_ASSERT_TRUE(doc["rst"].isNull());
+}
+
+// O1: a node that sends only on change announces its longest gap (TLV
+// 0x02, minutes) in every frame. The gateway uses it instead of the learned
+// interval, so a quiet stable room is not reported offline.
+static void test_announced_max_interval_sets_offline_timeout(void) {
+    AvailRig rig;
+    const std::string every30 = std::string("\x03\x02\x01\x1E", 4);
+    rig.loRa.push(kitchenFrame(10, every30));
+    rig.orchestrator.tick();
+    rig.clock.set(5 * kMin);
+    rig.loRa.push(kitchenFrame(11, every30));  // a change after 5 min
+    rig.orchestrator.tick();
+
+    // 3 x 30 min + 2 min, not 3 x 5 + 2 from the learned step.
+    rig.at(5 * kMin + 92 * kMin);
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+    rig.at(5 * kMin + 92 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+static void test_announcement_ends_when_frames_stop_carrying_it(void) {
+    AvailRig rig;
+    rig.loRa.push(kitchenFrame(10, std::string("\x03\x02\x01\x1E", 4)));
+    rig.orchestrator.tick();
+    // Packets taught nothing while announced; then plain frames 5 min apart.
+    rig.clock.set(5 * kMin);
+    rig.loRa.push(kitchenFrame(11));
+    rig.orchestrator.tick();
+    rig.clock.set(10 * kMin);
+    rig.loRa.push(kitchenFrame(12));
+    rig.orchestrator.tick();
+
+    rig.at(10 * kMin + 17 * kMin + 1);
+    TEST_ASSERT_EQUAL_STRING("offline", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
+static void test_low_battery_floor_still_applies_to_announced_interval(void) {
+    AvailRig rig;
+    // lb set (flags 0x19 = lb + session + ext), announced 5 min.
+    std::string f = kitchenFrame(10, std::string("\x03\x02\x01\x05", 4));
+    f[1] = static_cast<char>(0x19);
+    rig.loRa.push(f);
+    rig.orchestrator.tick();
+    rig.at(125 * kMin);
+    TEST_ASSERT_EQUAL_STRING("online", rig.mqtt.lastAvailability(kKitchenAvail).c_str());
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
+    RUN_TEST(test_node_health_is_published_and_kept_between_reports);
+    RUN_TEST(test_remove_node_forgets_node_health);
+    RUN_TEST(test_announced_max_interval_sets_offline_timeout);
+    RUN_TEST(test_announcement_ends_when_frames_stop_carrying_it);
+    RUN_TEST(test_low_battery_floor_still_applies_to_announced_interval);
 
     RUN_TEST(test_happy_path_publishes_discovery_and_state);
     RUN_TEST(test_state_message_is_retained_to_avoid_ha_discovery_race);
