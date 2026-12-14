@@ -701,7 +701,15 @@ MqttMessage buildSensorStateMessage(const SensorReading& reading, const LinkQual
     } else {
         doc["h"] = nullptr;
     }
-    if (reading.batteryVoltage.has_value()) doc["v"] = *reading.batteryVoltage; else doc["v"] = nullptr;
+    // Hundredths of a volt: the frame's 10 mV step. Unrounded, the float
+    // serialized as e.g. 4.119999886. Same midpoint nudge as `t`.
+    if (reading.batteryVoltage.has_value()) {
+        double hundredths = static_cast<double>(*reading.batteryVoltage) * 100.0;
+        hundredths += std::copysign(1e-3, hundredths);
+        doc["v"] = std::round(hundredths) / 100.0;
+    } else {
+        doc["v"] = nullptr;
+    }
     if (reading.batteryVoltage.has_value()) {
         doc["bat_pct"] = lipoBatteryPercent(*reading.batteryVoltage);
     } else {
@@ -770,7 +778,10 @@ MqttMessage buildEntityDiscovery(const std::string& component,
     if (!devClass.empty()) doc["dev_cla"] = devClass;
     doc["uniq_id"] = "lora_" + haId + "_" + suffix;
     if (!entCat.empty()) doc["ent_cat"] = entCat;
-    if (precision >= 0) doc["sugg_dsp_prec"] = precision;
+    // Home Assistant's abbreviation for suggested_display_precision. It
+    // ignores unknown keys, so the old "sugg_dsp_prec" did nothing and the
+    // battery voltage showed as "4 V".
+    if (precision >= 0) doc["sug_dsp_prc"] = precision;
     // Home Assistant keeps long-term (hourly) statistics only for sensors
     // with a state class; without it their history ends at recorder purge.
     if (!stateClass.empty()) doc["stat_cla"] = stateClass;

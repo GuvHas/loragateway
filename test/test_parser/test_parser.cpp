@@ -1405,17 +1405,52 @@ static void test_discovery_sets_temperature_and_humidity_display_precision(void)
     TEST_ASSERT_TRUE(t != nullptr);
     StaticJsonDocument<1024> tDoc;
     TEST_ASSERT_FALSE(deserializeJson(tDoc, t->payload));
-    TEST_ASSERT_TRUE(tDoc.containsKey("sugg_dsp_prec"));
-    TEST_ASSERT_EQUAL_INT(1, tDoc["sugg_dsp_prec"].as<int>());
+    TEST_ASSERT_TRUE(tDoc.containsKey("sug_dsp_prc"));
+    TEST_ASSERT_EQUAL_INT(1, tDoc["sug_dsp_prc"].as<int>());
 
     const MqttMessage* h = findDiscovery(messages, "h");
     TEST_ASSERT_TRUE(h != nullptr);
     StaticJsonDocument<1024> hDoc;
     TEST_ASSERT_FALSE(deserializeJson(hDoc, h->payload));
-    TEST_ASSERT_TRUE(hDoc.containsKey("sugg_dsp_prec"));
-    TEST_ASSERT_EQUAL_INT(0, hDoc["sugg_dsp_prec"].as<int>());
+    TEST_ASSERT_TRUE(hDoc.containsKey("sug_dsp_prc"));
+    TEST_ASSERT_EQUAL_INT(0, hDoc["sug_dsp_prc"].as<int>());
 }
 
+
+// Home Assistant's abbreviation is "sug_dsp_prc"; it silently ignored the
+// old "sugg_dsp_prec", so voltage showed as "4 V" instead of "4.12 V".
+static void test_discovery_uses_home_assistant_precision_abbreviation(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("kitchen", gateway);
+    for (const MqttMessage& m : messages) {
+        TEST_ASSERT_TRUE(m.payload.find("sugg_dsp_prec") == std::string::npos);
+    }
+}
+
+static void test_discovery_sets_voltage_display_precision_to_two(void) {
+    GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
+    std::vector<MqttMessage> messages = buildAutoDiscoveryMessages("kitchen", gateway);
+    const MqttMessage* v = findDiscovery(messages, "v");
+    TEST_ASSERT_TRUE(v != nullptr);
+    StaticJsonDocument<1024> doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, v->payload));
+    TEST_ASSERT_TRUE(doc.containsKey("sug_dsp_prc"));
+    TEST_ASSERT_EQUAL_INT(2, doc["sug_dsp_prc"].as<int>());
+}
+
+// The voltage is a float (10 mV steps from the frame, or parsed JSON), so
+// without rounding it serialized as e.g. 4.119999886.
+static void test_state_message_rounds_voltage_to_hundredths(void) {
+    const char* cases[][2] = {{R"({"id":"k","v":4.12})", "\"v\":4.12,"},
+                              {R"({"id":"k","v":3.905})", "\"v\":3.91,"},
+                              {R"({"id":"k","v":3.3})", "\"v\":3.3,"}};
+    for (const auto& c : cases) {
+        ParseResult parsed = parseSensorPayload(std::string(c[0]));
+        TEST_ASSERT_TRUE(parsed.ok());
+        MqttMessage msg = buildSensorStateMessage(parsed.reading, LinkQuality{-80}, "t");
+        TEST_ASSERT_TRUE_MESSAGE(msg.payload.find(c[1]) != std::string::npos, msg.payload.c_str());
+    }
+}
 
 static void test_discovery_includes_snr_sensor(void) {
     GatewayIdentity gateway{"LoRaGateway", "lora/incoming"};
@@ -1474,7 +1509,7 @@ static void test_discovery_includes_packet_loss_sensor(void) {
     TEST_ASSERT_EQUAL_STRING("{{ value_json.loss }}", doc["val_tpl"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("%", doc["unit_of_meas"].as<const char*>());
     TEST_ASSERT_EQUAL_STRING("diagnostic", doc["ent_cat"].as<const char*>());
-    TEST_ASSERT_EQUAL_INT(1, doc["sugg_dsp_prec"].as<int>());
+    TEST_ASSERT_EQUAL_INT(1, doc["sug_dsp_prc"].as<int>());
 }
 
 // ---------------------------------------------------------------------
@@ -1540,6 +1575,9 @@ int main(int argc, char** argv) {
     RUN_TEST(test_state_message_rounds_negative_temperature);
     RUN_TEST(test_state_message_rounds_decimal_midpoints_up);
     RUN_TEST(test_discovery_sets_temperature_and_humidity_display_precision);
+    RUN_TEST(test_discovery_uses_home_assistant_precision_abbreviation);
+    RUN_TEST(test_discovery_sets_voltage_display_precision_to_two);
+    RUN_TEST(test_state_message_rounds_voltage_to_hundredths);
     RUN_TEST(test_state_message_unknown_snr_and_loss_are_null);
     RUN_TEST(test_discovery_includes_snr_sensor);
     RUN_TEST(test_discovery_includes_packet_loss_sensor);

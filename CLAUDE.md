@@ -183,7 +183,10 @@ gateway and every node in one session.
 
 `t` is published rounded to 0.1 °C and `h` rounded to a whole percent
 (`buildSensorStateMessage()`), whatever the node sent, and their discovery
-configs set `sugg_dsp_prec` to 1 and 0. The DHT22 is only accurate to about
+configs set `sug_dsp_prc` to 1 and 0. `v` is rounded to 0.01 V (the
+frame's 10 mV step) with `sug_dsp_prc` 2. The key must be Home Assistant's
+abbreviation exactly: it ignores unknown keys, and the earlier
+`sugg_dsp_prec` silently did nothing (voltage showed as "4 V"). The DHT22 is only accurate to about
 ±0.5 °C and ±2 to 5 % RH, so further decimals are noise. The binary frame
 still carries `h` in 0.1 % steps; narrowing it would need a new frame version
 to save one byte.
